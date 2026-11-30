@@ -66,7 +66,7 @@ async def test_student_big_homework_button_sorts_effective_deadlines_and_has_dir
             due_choice=f"lesson:{lesson.id}",
         )
         await crm.move_lesson(session, admin, lesson.id, date(2026, 11, 21), time(10))
-    assert [b.text for b in ui.root_keyboard("student").keyboard[0]] == ["Мои ближайшие домашки"]
+    assert [b.text for b in ui.root_keyboard("student").keyboard[0]] == ["Мои ближайшие задания"]
     cast(Any, student.message).text = "Мои ближайшие домашки"
     await handlers.root_message(student.message, f["app"], student.state)
     page = cast(Any, student.message.bot).send_rich_message.await_args

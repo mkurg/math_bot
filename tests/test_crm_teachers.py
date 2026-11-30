@@ -131,7 +131,9 @@ async def test_teacher_start_and_my_courses_open_only_owned_courses(
     )
     driver = Driver(f, "771")
     await driver.click("c:mycourses:0")
-    buttons = cast(AsyncMock, driver.message.answer).await_args.kwargs["reply_markup"]
+    call = cast(AsyncMock, driver.message.answer).await_args
+    assert call is not None
+    buttons = call.kwargs["reply_markup"]
     assert any(
         b.callback_data == f"c:course:{f['primary'].id}"
         for row in buttons.inline_keyboard
@@ -349,7 +351,6 @@ async def test_teacher_can_mark_offline_homework_submitted_and_accepted_separate
     f = await teacher_family(db_sessions, modules)
     teacher, parent = Driver(f, "771"), Driver(f, "500")
     homework_id = f["own_hw"].id
-    await teacher.click(f"c:hwaccept:{homework_id}:0")
     await parent.click(f"c:hwsubmitted:{homework_id}:0")
     await teacher.click(f"c:hwsubmitted:{f['foreign_hw'].id}:0")
     async with db_sessions() as session:
@@ -358,7 +359,7 @@ async def test_teacher_can_mark_offline_homework_submitted_and_accepted_separate
     await teacher.click(f"c:hwsubmitted:{homework_id}:0")
     await teacher.click(f"c:hwsubmitted:{homework_id}:0")
     card = cast(AsyncMock, teacher.message.answer).await_args
-    assert card and "Сдана: Да\nПринята: Нет" in card.args[0]
+    assert card and "Ещё не принято · работа в боте" in card.args[0]
     async with db_sessions() as session:
         attempt = (
             await session.scalars(
@@ -374,7 +375,7 @@ async def test_teacher_can_mark_offline_homework_submitted_and_accepted_separate
     await teacher.click(f"c:hwaccept:{homework_id}:{attempt.id}")
     await parent.click(f"c:homework:{homework_id}")
     card = cast(AsyncMock, parent.message.answer).await_args
-    assert card and "Сдана: Да\nПринята: Да" in card.args[0]
+    assert card and "Принятие: Принято" in card.args[0]
     async with db_sessions() as session:
         stored = await session.get(HomeworkSubmission, attempt.id)
         assert stored and stored.status == "accepted" and stored.reviewed_by_id == teacher.user.id

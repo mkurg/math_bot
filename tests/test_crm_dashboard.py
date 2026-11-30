@@ -33,7 +33,7 @@ def links(call: Any) -> list[str]:
 
 
 def payload(call: Any) -> str:
-    return call.kwargs["rich_message"].html
+    return str(call.kwargs["rich_message"].html)
 
 
 async def dashboard_family(db_sessions: Any, modules: Any, monkeypatch: Any) -> dict[str, Any]:
@@ -404,12 +404,14 @@ async def test_school_subjects_are_grouped_and_lesson_actions_keep_primary_order
     child = f["users"]["200"].id
     await parent.click(f"c:subjects:{child}")
     normal = cast(AsyncMock, parent.message.answer).await_args
+    assert normal is not None
     assert "CSBH" not in " ".join(
         b.text for row in normal.kwargs["reply_markup"].inline_keyboard for b in row
     )
     assert f"c:schoolsubjects:{child}" in links(normal)
     await parent.click(f"c:schoolsubjects:{child}")
     school = cast(AsyncMock, parent.message.answer).await_args
+    assert school is not None
     assert "CSBH" in " ".join(
         b.text for row in school.kwargs["reply_markup"].inline_keyboard for b in row
     )

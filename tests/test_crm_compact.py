@@ -278,7 +278,8 @@ async def test_regular_message_fallback_does_not_split_a_short_table_into_many_r
         ui.keyboard([]),
     )
     cast(AsyncMock, message.answer).assert_awaited_once()
-    assert "Russian &lt;&amp;&gt;" in cast(AsyncMock, message.answer).await_args.args[0]
+    call = cast(AsyncMock, message.answer).await_args
+    assert call is not None and "Russian &lt;&amp;&gt;" in call.args[0]
 
 
 @pytest.mark.asyncio

@@ -57,7 +57,7 @@ async def test_owner_has_direct_full_day_and_both_children_own_week(
     assert any(x.startswith(f"d:lesson:{morning.id}:") for x in links(today))
     assert any(x.startswith(f"d:lesson:{evening.id}:") for x in links(today))
     assert "CSBH" not in payload(today) and "школа" not in payload(today)
-    assert "Домашка" in payload(today) and "Сдана" in payload(today)
+    assert "Задания" in payload(today) and "Принято" in payload(today)
     cast(Any, owner.message).text = "Мои занятия на неделю"
     await handlers.root_message(owner.message, f["app"], owner.state)
     week = cast(Any, owner.message.bot).send_rich_message.await_args
@@ -141,7 +141,7 @@ async def test_week_homework_counts_only_due_tasks_once(
     await owner.click("d:ownweek:0:0")
     week = cast(Any, owner.message.bot).edit_message_text.await_args
     row = next(r for r in re.findall(r"<tr>.*?</tr>", payload(week)) if "Ср 11.11 14:00" in r)
-    assert "Есть · 2" in row and "<td><b>Да</b></td>" in row
+    assert "Есть · 2" in row and "<td><b>1 из 2</b></td>" in row
     await owner.click(f"d:ownlesson:{target.id}:0:0")
     card = cast(Any, owner.message.bot).edit_message_text.await_args
     assert links(card)[-1] == "d:ownweek:0:0"
@@ -184,7 +184,7 @@ async def test_own_week_stays_owned_while_paging_and_legacy_link_uses_same_view(
                 session, owner.user, date(2026, 11, 9), date(2026, 11, 15), own_only=True
             )
         }
-    found = set()
+    found: set[int] = set()
     for page in (0, 1):
         await owner.click(f"d:ownweek:0:{page}")
         view = cast(Any, owner.message.bot).edit_message_text.await_args
@@ -197,4 +197,5 @@ async def test_own_week_stays_owned_while_paging_and_legacy_link_uses_same_view(
     await parent.click("d:ownweek:0:0")
     cast(Any, parent.message.bot).edit_message_text.assert_not_awaited()
     await owner.click(f"d:ownlesson:{f['other'].id}:0:0")
-    assert "другого преподавателя" in cast(AsyncMock, owner.message.answer).await_args.args[0]
+    call = cast(AsyncMock, owner.message.answer).await_args
+    assert call is not None and "другого преподавателя" in call.args[0]

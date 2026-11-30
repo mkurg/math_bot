@@ -364,7 +364,7 @@ async def test_numeral_student_pad_hint_menus_and_admin_assignment(
     await test_handlers.test_menu(message, app)
     assert cast(AsyncMock, message.answer).await_count == 4
     menu_markup = cast(AsyncMock, message.answer).await_args_list[0].kwargs["reply_markup"]
-    assert menu_markup.keyboard[0][0].text == "Мои ближайшие домашки"
+    assert menu_markup.keyboard[0][0].text == "Мои ближайшие задания"
     practice_markup = cast(AsyncMock, message.answer).await_args_list[1].kwargs["reply_markup"]
     tier_labels = [row[0].text for row in practice_markup.inline_keyboard[:3]]
     assert tier_labels == [
@@ -442,7 +442,7 @@ async def test_russian_algebra_theory_reply_button_opens_all_units(
     assert "📚 Теория" in learning.LEARNING_MENU_LABELS
     await menu.menu_command(message, app)
     main_markup = cast(AsyncMock, message.answer).await_args_list[0].kwargs["reply_markup"]
-    assert main_markup.keyboard[0][0].text == "Мои ближайшие домашки"
+    assert main_markup.keyboard[0][0].text == "Мои ближайшие задания"
 
     await learning.learning_menu(message, app)
     theory_call = cast(AsyncMock, message.answer).await_args_list[1]

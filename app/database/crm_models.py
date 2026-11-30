@@ -246,8 +246,23 @@ class Homework(TimestampMixin, Base):
     topic_id: Mapped[str | None] = mapped_column(String(64))
     source: Mapped[str] = mapped_column(String(200), default="")
     source_key: Mapped[str | None] = mapped_column(String(200), unique=True)
+    kind: Mapped[str] = mapped_column(String(16), default="homework", server_default="homework")
+    assessment_mode: Mapped[str] = mapped_column(String(16), default="home", server_default="home")
+    assessment_topics: Mapped[str] = mapped_column(Text, default="", server_default="")
+    grade: Mapped[int | None] = mapped_column(Integer)
+    points: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    feedback: Mapped[str] = mapped_column(Text, default="", server_default="")
+    accepted_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    review_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    previous_homework_id: Mapped[int | None] = mapped_column(
+        ForeignKey("homework.id", ondelete="SET NULL")
+    )
 
     __table_args__ = (
+        CheckConstraint("kind IN ('homework', 'assessment')", name="homework_kind"),
+        CheckConstraint("assessment_mode IN ('home', 'lesson')", name="assessment_mode"),
+        CheckConstraint("grade IS NULL OR grade BETWEEN 2 AND 5", name="homework_grade"),
         CheckConstraint(
             "status IN ('assigned', 'submitted', 'revision', 'checked', 'cancelled')",
             name="homework_status",
@@ -311,6 +326,22 @@ class SubjectMaterial(TimestampMixin, Base):
     title: Mapped[str] = mapped_column(String(200))
     description: Mapped[str] = mapped_column(Text, default="")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    lesson_id: Mapped[int | None] = mapped_column(ForeignKey("lessons.id", ondelete="SET NULL"))
+    kind: Mapped[str] = mapped_column(String(16), default="other", server_default="other")
+    visibility: Mapped[str] = mapped_column(String(16), default="family", server_default="family")
+    material_date: Mapped[date | None] = mapped_column(Date)
+    source_key: Mapped[str | None] = mapped_column(String(200), unique=True)
+    previous_material_id: Mapped[int | None] = mapped_column(
+        ForeignKey("subject_materials.id", ondelete="SET NULL")
+    )
+
+    __table_args__ = (
+        CheckConstraint("visibility IN ('family', 'teacher')", name="material_visibility"),
+        CheckConstraint(
+            "kind IN ('presentation', 'textbook', 'reference', 'audio', 'plan', 'other')",
+            name="material_kind",
+        ),
+    )
 
 
 class MaterialAttachment(TimestampMixin, Base):
@@ -325,6 +356,67 @@ class MaterialAttachment(TimestampMixin, Base):
     __table_args__ = (
         CheckConstraint("kind IN ('photo','document')", name="material_attachment_kind"),
     )
+
+
+class HomeworkReview(TimestampMixin, Base):
+    """Append-only teacher decisions, independent of student uploads."""
+
+    __tablename__ = "homework_reviews"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    homework_id: Mapped[int] = mapped_column(
+        ForeignKey("homework.id", ondelete="CASCADE"), index=True
+    )
+    actor_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    decision: Mapped[str] = mapped_column(String(16))
+    feedback: Mapped[str] = mapped_column(Text, default="")
+    grade: Mapped[int | None] = mapped_column(Integer)
+    points: Mapped[str] = mapped_column(String(64), default="")
+    version: Mapped[int] = mapped_column(Integer)
+    __table_args__ = (
+        UniqueConstraint("homework_id", "version"),
+        CheckConstraint(
+            "decision IN ('accepted', 'revision', 'reopened', 'cancelled', 'graded')",
+            name="review_decision",
+        ),
+        CheckConstraint("grade IS NULL OR grade BETWEEN 2 AND 5", name="review_grade"),
+    )
+
+
+class CourseTopic(TimestampMixin, Base):
+    __tablename__ = "course_topics"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    course_id: Mapped[int] = mapped_column(ForeignKey("courses.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    planned_date: Mapped[date | None] = mapped_column(Date)
+    source_key: Mapped[str | None] = mapped_column(String(200), unique=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+
+
+class LessonOutcome(TimestampMixin, Base):
+    __tablename__ = "lesson_outcomes"
+    lesson_id: Mapped[int] = mapped_column(
+        ForeignKey("lessons.id", ondelete="CASCADE"), primary_key=True
+    )
+    author_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    taught_on: Mapped[date] = mapped_column(Date)
+    actual_topics: Mapped[str] = mapped_column(Text)
+    observation: Mapped[str] = mapped_column(Text, default="")
+    next_step: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class LessonTopic(Base):
+    __tablename__ = "lesson_topics"
+    lesson_id: Mapped[int] = mapped_column(
+        ForeignKey("lesson_outcomes.lesson_id", ondelete="CASCADE"), primary_key=True
+    )
+    topic_id: Mapped[int] = mapped_column(
+        ForeignKey("course_topics.id", ondelete="CASCADE"), primary_key=True
+    )
+    coverage: Mapped[str] = mapped_column(String(16), default="started")
+    __table_args__ = (CheckConstraint("coverage IN ('started', 'covered')", name="topic_coverage"),)
 
 
 class SupervisionNote(TimestampMixin, Base):

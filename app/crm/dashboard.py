@@ -23,7 +23,7 @@ from app.database.crm_models import (
     Subject,
 )
 from app.database.models import User
-from app.services import crm
+from app.services import crm, journal
 
 SIZE = 8
 STAFF = {"admin", "teacher"}
@@ -104,7 +104,7 @@ async def homework_labels(
         if not tasks:
             result[ident] = ("Нет", "—")
             continue
-        submitted = sum(h.status in {"submitted", "checked", "revision"} for h in tasks)
+        submitted = sum(h.status == "checked" for h in tasks)
         label = (
             "Да"
             if submitted == len(tasks)
@@ -188,12 +188,15 @@ async def own_week_page(
         if profiles
         else "Своих курсов пока нет. "
     )
-    summary += "ДЗ — задания со сроком к уроку. «Сдана» не означает «принята»."
+    summary += (
+        "ДЗ — задания со сроком к уроку. Принятие отмечает преподаватель; "
+        "загрузка в бот не обязательна."
+    )
     await send_panel(
         message,
         f"Мои занятия · {start:%d.%m}–{start + timedelta(days=6):%d.%m.%Y}"
         f" · {week_label(app, start)}",
-        [Table(("Когда", "Ученик · предмет", "Домашка", "Сдана"), cells)] if cells else [],
+        [Table(("Когда", "Ученик · предмет", "Задания", "Принято"), cells)] if cells else [],
         ui.keyboard(rows, "d:home"),
         summary=summary if views else "На эту неделю ваших занятий нет. " + summary,
         replace=replace,
@@ -357,7 +360,7 @@ async def day_page(
 
     def tables_for(items: list[crm.LessonView]) -> list[Table]:
         result = []
-        columns = ("Время", "Занятие", "Домашка", "Сдана") if own else ("Время", "Занятие")
+        columns = ("Время", "Занятие", "Задания", "Принято") if own else ("Время", "Занятие")
         for profile in students:
             cells = [
                 cells_by_id[v.lesson.id]
@@ -695,7 +698,7 @@ async def homework_page(
             ui.button(mark(label, status == value), link(t=value))
             for value, label in (
                 ("active", "Сделать" if actor.role == "student" else "Актуальные"),
-                ("submitted", "На проверке" if actor.role == "student" else "Сдано"),
+                ("submitted", "Работы в боте"),
                 ("archive", "Архив"),
             )
         ]
@@ -715,6 +718,11 @@ async def homework_page(
         )
     if actor.role != "student":
         rows.append([ui.button("Выбрать ребёнка", picker_link("hw", status, own))])
+    if actor.role in STAFF:
+        rows += [
+            [ui.button("Ревизия · " + profile.name, f"j:revision:{profile.student_id}:0:0")]
+            for profile in profiles
+        ]
     tables = []
     today = crm.local_today(app.settings.default_timezone)
     for profile in profiles:
@@ -722,23 +730,17 @@ async def homework_page(
         for h, subject, child in selected:
             if child.student_id != profile.student_id:
                 continue
-            label = {
-                "assigned": "Не сдана",
-                "revision": "На доработке",
-                "submitted": "Сдана · не принята",
-                "checked": "Сдана · принята",
-                "cancelled": "Отменена",
-            }[h.status]
+            label = journal.acceptance_label(h)
             due = await ui.homework_due_label(session, h)
             day, _ = deadlines[h.id]
             if h.status in {"assigned", "revision"} and day:
                 if day < today:
-                    due = "Просрочено · " + due
+                    due = "Срок прошёл · " + due
                 elif day == today:
                     due = "Сегодня · " + due
                 elif day == today + timedelta(days=1):
                     due = "Завтра · " + due
-            cells.append((short(subject.name + " · " + h.title, 80), due, label))
+            cells.append((short(subject.name + " · " + journal.task_label(h), 80), due, label))
             prefix = subject.name if actor.role == "student" else profile.name
             rows.append([ui.button(short(prefix + " · " + h.title, 65), f"c:homework:{h.id}")])
             if actor.role == "student":
@@ -765,7 +767,7 @@ async def homework_page(
             ]
         )
     title = (
-        "Мои ближайшие домашки"
+        "Мои ближайшие задания"
         if actor.role == "student" and status == "active"
         else "Домашние задания"
     )

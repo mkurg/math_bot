@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
-from sqlalchemy import Select, or_, select
+from sqlalchemy import Select, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database.crm_models import Course, MaterialAttachment, SubjectMaterial
+from app.database.crm_models import Course, Lesson, MaterialAttachment, SubjectMaterial
 from app.database.models import User
 from app.services import crm
 
@@ -17,6 +18,18 @@ async def visible_query(
     query = select(SubjectMaterial).where(
         SubjectMaterial.subject_id == subject_id, SubjectMaterial.is_active.is_(True)
     )
+    if actor.role != "admin":
+        query = query.where(
+            or_(
+                SubjectMaterial.visibility == "family",
+                SubjectMaterial.author_id == actor.id if actor.role == "teacher" else false(),
+                SubjectMaterial.course_id.in_(
+                    select(Course.id).where(Course.teacher_user_id == actor.id)
+                )
+                if actor.role == "teacher"
+                else false(),
+            )
+        )
     if actor.role == "teacher" and not await crm.can_read_family_homework(
         session, actor, ss.student_id
     ):
@@ -57,6 +70,13 @@ async def create_material(
     description: str,
     attachments: list[dict[str, Any]],
     course_id: int | None = None,
+    *,
+    kind: str = "other",
+    visibility: str = "family",
+    material_date: date | None = None,
+    lesson_id: int | None = None,
+    previous_material_id: int | None = None,
+    source_key: str | None = None,
 ) -> SubjectMaterial:
     crm.require_staff(actor)
     await crm.require_subject(session, actor, subject_id)
@@ -66,6 +86,28 @@ async def create_material(
         course = await crm.require_course(session, actor, course_id)
         if course.subject_id != subject_id or not course.is_active:
             raise crm.AccessDenied("Курс недоступен для этого предмета.")
+    if kind not in {
+        "presentation",
+        "textbook",
+        "reference",
+        "audio",
+        "plan",
+        "other",
+    } or visibility not in {"family", "teacher"}:
+        raise ValueError("Выберите вид материала и доступ.")
+    if lesson_id is not None:
+        lesson = await session.get(Lesson, lesson_id)
+        if not lesson or lesson.course_id != course_id or lesson.is_superseded:
+            raise crm.AccessDenied("Урок не относится к этому курсу.")
+        material_date = material_date or lesson.scheduled_date
+    if previous_material_id is not None:
+        previous = await require_material(session, actor, previous_material_id, manage=True)
+        if previous.subject_id != subject_id or previous.course_id != course_id:
+            raise crm.AccessDenied("Новая версия должна относиться к тому же курсу.")
+    if source_key and await session.scalar(
+        select(SubjectMaterial.id).where(SubjectMaterial.source_key == source_key)
+    ):
+        raise ValueError("Материал с таким источником уже добавлен.")
     if not title.strip() or len(title) > 200 or len(description) > 12000:
         raise ValueError("Укажите название до 200 символов и описание до 12000.")
     if not description.strip() and not attachments:
@@ -85,6 +127,12 @@ async def create_material(
         author_id=actor.id,
         title=title.strip(),
         description=description,
+        kind=kind,
+        visibility=visibility,
+        material_date=material_date,
+        lesson_id=lesson_id,
+        previous_material_id=previous_material_id,
+        source_key=source_key,
     )
     session.add(item)
     await session.flush()

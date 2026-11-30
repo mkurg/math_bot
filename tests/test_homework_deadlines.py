@@ -16,8 +16,8 @@ from tests.test_crm_teachers import teacher_family
 
 class FrozenDateTime(datetime):
     @classmethod
-    def now(cls, tz: Any = None) -> datetime:
-        return datetime(2026, 11, 4, 12, tzinfo=UTC).astimezone(tz or UTC)
+    def now(cls, tz: Any = None) -> FrozenDateTime:
+        return cls(2026, 11, 4, 12, tzinfo=UTC).astimezone(tz or UTC)
 
 
 async def deadline_family(db_sessions: Any, modules: Any, monkeypatch: Any) -> dict[str, Any]:

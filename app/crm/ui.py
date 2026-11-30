@@ -26,8 +26,10 @@ from app.database.crm_models import (
     GuardianStudent,
     Homework,
     HomeworkAttachment,
+    HomeworkReview,
     HomeworkSubmission,
     Lesson,
+    LessonOutcome,
     LessonReport,
     MonthlyPlan,
     ScheduleRule,
@@ -39,13 +41,15 @@ from app.database.crm_models import (
     SupervisionNote,
 )
 from app.database.models import User
-from app.services import crm
+from app.services import crm, journal
 
 PAGE_SIZE = 8
 NEXT_PAGE_SIZE = 24
 WEEK_MESSAGE_LIMIT = 16000
 WEEK_BUTTON_LIMIT = 60
 ROOT_LABELS = {
+    "Мои ближайшие задания",
+    "Задания",
     "Мои ближайшие домашки",
     "Все уроки сегодня",
     "Мои занятия на неделю",
@@ -257,15 +261,15 @@ async def send_page(
 def root_keyboard(role: str) -> ReplyKeyboardMarkup:
     rows = [["Сегодня", "Мои занятия на неделю" if role in {"admin", "teacher"} else "Расписание"]]
     if role == "teacher":
-        rows.extend([["Расписание", "Домашки"], ["Мои курсы", "Ещё"]])
+        rows.extend([["Расписание", "Задания"], ["Мои курсы", "Ещё"]])
     elif role == "student":
-        rows = [["Мои ближайшие домашки"], ["Сегодня", "Расписание"], ["Предметы", "Ещё"]]
+        rows = [["Мои ближайшие задания"], ["Сегодня", "Расписание"], ["Предметы", "Ещё"]]
     elif role == "admin":
         rows.extend(
-            [["Все уроки сегодня"], ["Расписание", "Домашки"], ["Ученики", "Оплаты"], ["Ещё"]]
+            [["Все уроки сегодня"], ["Расписание", "Задания"], ["Ученики", "Оплаты"], ["Ещё"]]
         )
     else:
-        rows.extend([["Домашки", "Дети"], ["Оплаты", "Ещё"]])
+        rows.extend([["Задания", "Дети"], ["Оплаты", "Ещё"]])
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text=t) for t in row] for row in rows],
         resize_keyboard=True,
@@ -337,6 +341,8 @@ async def student_page(
             button("Предметы", f"c:subjects:{student_id}"),
         ],
         [button("Домашние задания", f"c:hwlist:{student_id}:0:0")],
+        [button("Незакрытые задания / ревизия", f"j:revision:{student_id}:0:0")],
+        [button("Итоги по предметам", f"j:studentreport:{student_id}")],
     ]
     if actor.role != "teacher":
         rows.append([button("Ревизии и следующие шаги", f"c:notes:{student_id}:0")])
@@ -436,6 +442,14 @@ async def subject_page(
     rows = [
         [button("Домашние задания", f"c:hwlist:{ss.student_id}:{subject_id}:0")],
         [button("Материалы", f"c:materials:{subject_id}:0")],
+        [
+            button("Что прошли", f"j:choose:{subject_id}:history"),
+            button("Программа", f"j:choose:{subject_id}:program"),
+        ],
+        [
+            button("Итоги месяца", f"j:choose:{subject_id}:summary"),
+            button("Проверочные", f"j:choose:{subject_id}:assessments"),
+        ],
     ]
     for index, topic in enumerate(app.registry.enabled_topics()):
         if topic.metadata.topic_id in allowed:
@@ -780,7 +794,7 @@ async def upcoming_lesson_buttons(
             rows.append([button("Домашка к ближайшему уроку", f"c:upcominghw:{view.lesson.id}")])
         return rows
     return (
-        [[button("Мои ближайшие домашки", "d:hw:0:active:0:0:nearest")]]
+        [[button("Мои ближайшие задания", "d:hw:0:active:0:0:nearest")]]
         if actor.role == "student"
         else []
     )
@@ -838,6 +852,11 @@ async def lesson_page(
         text += "\n\n<b>Тема</b>\n" + escaped_text(
             lesson.topic if more else short(lesson.topic, 400)
         )
+    outcome = await session.get(LessonOutcome, lesson.id)
+    if outcome:
+        text += "\n\n<b>Фактически прошли</b>\n" + escaped_text(short(outcome.actual_topics, 500))
+        if outcome.observation:
+            text += "\n" + escaped_text(short(outcome.observation, 300))
     notes = visible_notes(lesson.notes or v.course.notes)
     if notes and more:
         text += "\n\n" + escaped_text(notes)
@@ -918,6 +937,12 @@ async def lesson_page(
         rows = [*upcoming_rows, *rows]
     if staff:
         rows.append([button("Перенести", f"c:move:{lesson.id}")])
+        rows.append([button("Записать итоги урока", f"j:editoutcome:{lesson.id}")])
+        rows.append([button("Добавить материал урока", f"j:lessonmaterial:{lesson.id}")])
+    rows.append(
+        [button("Материалы этого урока", f"c:materials:{v.course.subject_id}:0:all:{lesson.id}")]
+    )
+    rows.append([button("Итоги и пройденные темы", f"j:outcome:{lesson.id}")])
     rows.append([button("Материалы предмета", f"c:materials:{v.course.subject_id}:0")])
     if actor.role in {"admin", "teacher"}:
         if lesson.status == "cancelled":
@@ -1038,6 +1063,18 @@ async def course_page(message: Message, session: AsyncSession, actor: User, cour
     if not read_only or await crm.can_read_family_homework(session, actor, ss.student_id):
         rows.append([button("Домашние задания курса", f"c:coursehwlist:{c.id}:0")])
         rows.append([button("Материалы предмета", f"c:materials:{ss.id}:0")])
+        rows += [
+            [
+                button("Что прошли", f"j:history:{c.id}:0"),
+                button("Программа", f"j:program:{c.id}:0"),
+            ],
+            [
+                button("Итоги месяца", f"j:summary:{c.id}:0"),
+                button("Проверочные", f"j:assessments:{c.id}:0"),
+            ],
+        ]
+        if actor.role in {"admin", "teacher"} and not read_only:
+            rows.append([button("Назначить проверочную", f"j:newassessment:{c.id}")])
     tables = [Table(("День", "Время", "Повтор", "С", "Статус"), cells)] if c.is_active else []
     if not c.is_active:
         history = (
@@ -1190,14 +1227,14 @@ async def homework_list(
         rows.append([button("Записать задание", f"c:newhw:{subject_id}")])
     tables = [
         Table(
-            ("№", "Ученик · предмет", "Задание", "Срок", "Сдана", "Принята"),
+            ("№", "Ученик · предмет", "Задание", "Срок", "Принятие"),
             [
                 (
                     str(page_offset(page) + i),
                     f"{student.name} · {subject.name}",
-                    short(h.title) + (" · отменено" if h.status == "cancelled" else ""),
+                    short(journal.task_label(h)),
                     deadlines[h.id],
-                    *HW_MARKS[h.status],
+                    journal.acceptance_label(h),
                 )
                 for i, (h, subject, student) in enumerate(records[:PAGE_SIZE], 1)
             ],
@@ -1243,8 +1280,8 @@ async def lesson_homework_page(
     tables = (
         [
             Table(
-                ("Задание", "Сдана", "Принята"),
-                [(h.title, *HW_MARKS[h.status]) for h in selected],
+                ("Задание", "Принятие"),
+                [(journal.task_label(h), journal.acceptance_label(h)) for h in selected],
             )
         ]
         if selected
@@ -1274,6 +1311,13 @@ async def lesson_homework_page(
 
 
 async def homework_due_label(session: AsyncSession, homework: Homework) -> str:
+    if homework.kind == "assessment" and homework.assessment_mode == "lesson":
+        lesson = await session.get(Lesson, homework.lesson_id) if homework.lesson_id else None
+        return (
+            f"На уроке {lesson.scheduled_date:%d.%m.%Y} · {lesson_time_label(lesson)}"
+            if lesson
+            else "На уроке (дата уточняется)"
+        )
     day, lesson = await crm.homework_deadline(session, homework)
     if day is None:
         return "К следующему уроку (ещё не назначен)" if homework.due_kind == "next_lesson" else "—"
@@ -1336,16 +1380,40 @@ async def homework_page(
     due_label = await homework_due_label(session, h)
     text = f"<b>{escape(h.title)}</b>\n{escape(student.name)} · {escape(subject.name)}"
     if actor.role == "student":
-        heading = "Подготовить к: " + due_label if due_label != "—" else "Срок не указан"
+        heading = (
+            due_label
+            if h.kind == "assessment" and h.assessment_mode == "lesson"
+            else "Подготовить к: " + due_label
+            if due_label != "—"
+            else "Срок не указан"
+        )
         text = f"<b>{escape(heading)}</b>\n\n" + text
         if course:
             text += " · " + escape(course.teacher_name)
-    submitted, accepted = HW_MARKS[h.status]
-    text += (
-        "\nЗадание отменено."
-        if h.status == "cancelled"
-        else (f"\nСдана: {submitted}\nПринята: {accepted}")
-    )
+    text += "\nПринятие: " + journal.acceptance_label(h)
+    if h.status == "checked" and (h.accepted_by_id or h.accepted_at):
+        reviewer = await session.get(User, h.accepted_by_id) if h.accepted_by_id else None
+        if reviewer:
+            text += " · " + escape(reviewer.display_name)
+        if h.accepted_at:
+            text += f" · {h.accepted_at.astimezone(ZoneInfo(student.timezone)):%d.%m.%Y}"
+    if h.kind == "assessment":
+        text += "\n<b>Проверочная</b> · " + (
+            "На уроке" if h.assessment_mode == "lesson" else "На дом"
+        )
+        text += "\nТемы: " + escaped_text(h.assessment_topics)
+        text += "\nОценка: " + (
+            str(h.grade) if h.grade is not None else "не выставлена / без оценки"
+        )
+        if h.points:
+            text += " · " + escape(h.points)
+        if h.previous_homework_id:
+            text += "\nПовторная работа; предыдущий результат сохранён."
+    if h.feedback:
+        text += "\n\n<b>Комментарий преподавателя</b>\n" + escaped_text(h.feedback)
+    due, _ = await crm.homework_deadline(session, h)
+    if due and due < crm.local_today(student.timezone) and h.status not in {"checked", "cancelled"}:
+        text += "\nСрок прошёл, принятие не отмечено."
     text += f"\nЗадано: {h.assigned_on:%d.%m.%Y}"
     text += "\nСрок: " + due_label
     text += "\n\n" + escaped_text(h.description)
@@ -1380,12 +1448,22 @@ async def homework_page(
     ).all()
     rows = []
     if can_manage:
-        latest_id = submissions[0].id if submissions else 0
-        if h.status in {"assigned", "revision"}:
-            label = "Отметить сдачу" if h.status == "assigned" else "Отметить повторную сдачу"
-            rows.append([button(label, f"c:hwsubmitted:{h.id}:{latest_id}")])
-        elif h.status == "submitted":
-            rows.append([button("Принять работу", f"c:hwaccept:{h.id}:{latest_id}")])
+        if h.status not in {"checked", "cancelled"}:
+            rows += [
+                [button("Принять", f"j:accept:{h.id}:{h.review_version}")],
+                [button("Нужна доработка", f"j:revise:{h.id}:{h.review_version}")],
+            ]
+        elif h.status == "checked":
+            rows.append([button("Отменить принятие", f"j:reopen:{h.id}:{h.review_version}")])
+        elif h.status == "cancelled":
+            rows.append([button("Вернуть задание", f"j:reopen:{h.id}:{h.review_version}")])
+        if h.kind == "assessment" and h.status != "cancelled":
+            rows += [
+                [button("Выставить оценку / баллы", f"j:grade:{h.id}:{h.review_version}")],
+                [button("Назначить повторную", f"j:retake:{h.id}")],
+            ]
+    if h.previous_homework_id:
+        rows.append([button("Предыдущая проверочная", f"c:homework:{h.previous_homework_id}")])
     if actor.role == "student" and files:
         rows.append(
             [
@@ -1407,7 +1485,7 @@ async def homework_page(
                     if h.status == "revision"
                     else "Отправить новую версию"
                     if h.status == "submitted"
-                    else "Отправить выполненную работу",
+                    else "Отправить работу в бот (необязательно)",
                     f"c:submit:{h.id}{tail}",
                 )
             ]
@@ -1441,7 +1519,32 @@ async def homework_page(
         rows.append([button("Изменить срок", f"c:hwdate:{h.id}")])
         if h.status != "cancelled":
             rows.append([button("Изменить текст задания", f"c:hwtext:{h.id}")])
-            rows.append([button("Отменить задание", f"c:cancelhw:{h.id}")])
+            rows.append([button("Снять задание", f"j:cancel:{h.id}:{h.review_version}")])
+    reviews = (
+        await session.execute(
+            select(HomeworkReview, User.display_name)
+            .outerjoin(User, User.id == HomeworkReview.actor_id)
+            .where(HomeworkReview.homework_id == h.id)
+            .order_by(HomeworkReview.version.desc())
+            .limit(8)
+        )
+    ).all()
+    if reviews and (show_history or actor.role != "student"):
+        text += "\n\n<b>История проверок</b>"
+        for review, name in reviews:
+            review_day = review.created_at.astimezone(ZoneInfo(student.timezone))
+            text += (
+                f"\n{review_day:%d.%m.%Y} · {escape(name or 'Преподаватель')}: "
+                + journal.DECISIONS[review.decision]
+            )
+            if review.grade is not None:
+                text += f" Оценка: {review.grade}."
+            if review.points:
+                text += " " + escape(review.points)
+            if review.feedback:
+                text += "\n" + escaped_text(short(review.feedback, 500))
+    if reviews and actor.role == "student" and not show_history and not submissions:
+        rows.append([button("История проверок", f"c:hwhistory:{h.id}{tail}")])
     if h.topic_id:
         rows.append([button("Открыть учебные модули предмета", f"c:subject:{ss.id}")])
     back = (

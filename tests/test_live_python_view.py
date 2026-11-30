@@ -3,7 +3,7 @@ from __future__ import annotations
 from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -24,7 +24,7 @@ class VisibleHTML(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.tags: list[str] = []
-        self.text = []
+        self.text: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         self.tags.append(tag)
@@ -76,7 +76,7 @@ async def test_live_python_theory_question_and_reconnection_use_student_html_and
     bot = AsyncMock()
     message = fake_message(student.telegram_user_id, bot)
     await learning.learning_unit(fake_callback(message, "lu:0", student.telegram_user_id, bot), app)
-    student_html = message.answer.await_args.args[0]
+    student_html = cast(Any, message.answer).await_args.args[0]
     teacher = "".join(
         c.kwargs["text"]
         for c in bot.send_message.await_args_list
@@ -95,9 +95,9 @@ async def test_live_python_theory_question_and_reconnection_use_student_html_and
         assert st
         st.live_lesson_enabled = False
     bot.send_message.reset_mock()
-    message.answer.reset_mock()
+    cast(AsyncMock, message.answer).reset_mock()
     await send_question(bot, message, app, question, practice)
-    shown = message.answer.await_args.args[0]
+    shown = cast(Any, message.answer).await_args.args[0]
     async with db_sessions() as session:
         st = await session.get(StudentSettings, student.id)
         assert st

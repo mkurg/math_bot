@@ -133,6 +133,7 @@ async def test_quick_confirmation_changes_certainty_in_place(
     assert f"c:lessonmore:{ids[0]}" in callbacks(card.kwargs["reply_markup"])
     await admin.click(f"c:lessonmore:{ids[0]}")
     details = cast(AsyncMock, admin.message.answer).await_args
+    assert details is not None
     assert f"c:lessonweek:{ids[0]}" in callbacks(details.kwargs["reply_markup"])
     await admin.click(f"c:lessonweek:{ids[0]}")
     week = cast(Any, admin.message.bot).edit_message_text.await_args

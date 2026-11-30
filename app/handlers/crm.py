@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot import Application
 from app.crm import dashboard, ui
+from app.crm import journal as journal_ui
 from app.crm import materials as material_ui
 from app.crm.homework_context import HomeworkContext
 from app.database.crm_models import (
@@ -322,6 +323,8 @@ async def save_form(app: Application, user: User, data: dict[str, Any]) -> tuple
         return time.fromisoformat(v[key]) if v.get(key) else None
 
     async with app.sessions() as session, session.begin():
+        if kind.startswith("journal_"):
+            return await journal_ui.save_form(session, user, data)
         if kind == "material":
             item = await materials.create_material(
                 session,
@@ -370,6 +373,7 @@ async def save_form(app: Application, user: User, data: dict[str, Any]) -> tuple
             if h.status == "cancelled":
                 raise ValueError("Задание отменено.")
             h.description = v["description"]
+            h.review_version += 1
             await crm.event(session, user, "homework", h.id, "Изменён текст задания.")
             return "homework", h.id
         if kind in {"hwdate", "cancelhw"}:
@@ -651,6 +655,8 @@ async def show_result(
                 "account": ui.account_page,
                 "entry": ui.entry_page,
                 "note": ui.note_page,
+                "journalprogram": journal_ui.program_page,
+                "journalsummary": journal_ui.summary_page,
             }
             await methods[destination](message, session, user, ident)
 
@@ -1423,7 +1429,14 @@ async def root_message(message: Message, app: Application, state: FSMContext) ->
                 await dashboard.day_page(
                     message, app, session, user, own=False, history=True, family=True
                 )
-            elif text in {"/homework", "Домашние задания", "Домашки", "Мои ближайшие домашки"}:
+            elif text in {
+                "/homework",
+                "Домашние задания",
+                "Домашки",
+                "Мои ближайшие домашки",
+                "Задания",
+                "Мои ближайшие задания",
+            }:
                 await dashboard.homework_page(message, app, session, user)
             elif text in {"/subjects", "Предметы"}:
                 students = await crm.visible_students(session, user, schedule=True)
@@ -1525,6 +1538,7 @@ async def confirm_message(message: Message) -> None:
 
 @router.callback_query(F.data.startswith("c:"))
 @router.callback_query(F.data.startswith("d:"))
+@router.callback_query(F.data.startswith("j:"))
 async def navigate(callback: CallbackQuery, app: Application, state: FSMContext) -> None:
     await callback.answer()
     if not callback.message or not callback.data:
@@ -1538,6 +1552,10 @@ async def navigate(callback: CallbackQuery, app: Application, state: FSMContext)
     parts = callback.data.split(":")
     action, args = parts[1], parts[2:]
     try:
+        if parts[0] == "j":
+            async with app.sessions() as session, session.begin():
+                await journal_ui.navigate(message, app, session, user, state, parts[1:])
+            return
         if parts[0] == "d":
             if action == "noop":
                 return
@@ -1622,8 +1640,14 @@ async def navigate(callback: CallbackQuery, app: Application, state: FSMContext)
                             context=HomeworkContext.parse(origin.split(":")) if origin else None,
                         )
                 else:
-                    await message.answer("Сохранено.")
-                    await show_result(message, app, user, destination, ident)
+                    if destination == "materialsearch":
+                        async with app.sessions() as session, session.begin():
+                            await material_ui.list_page(
+                                message, session, user, ident, search=data["values"]["query"]
+                            )
+                    else:
+                        await message.answer("Сохранено.")
+                        await show_result(message, app, user, destination, ident)
                 return
             if current != Form.value.state:
                 raise ValueError("Этот шаг уже завершён.")
@@ -1832,7 +1856,13 @@ async def navigate(callback: CallbackQuery, app: Application, state: FSMContext)
                 )
             elif action == "materials":
                 await material_ui.list_page(
-                    message, session, user, int(args[0]), int(args[1]) if len(args) > 1 else 0
+                    message,
+                    session,
+                    user,
+                    int(args[0]),
+                    int(args[1]) if len(args) > 1 else 0,
+                    kind=args[2] if len(args) > 2 else "all",
+                    lesson_id=int(args[3]) if len(args) > 3 else 0,
                 )
             elif action == "material":
                 await material_ui.material_page(message, session, user, int(args[0]))

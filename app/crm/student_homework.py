@@ -13,7 +13,7 @@ from app.crm.compact import Table, render_tables, send_panel, short
 from app.crm.homework_context import HomeworkContext
 from app.database.crm_models import Homework, HomeworkAttachment, StudentSubject, Subject
 from app.database.models import User
-from app.services import crm
+from app.services import crm, journal
 
 
 async def page(
@@ -98,16 +98,10 @@ async def page(
             )
             if section != "active" or sort == "new":
                 caption = profile.name
-            label = short(subject.name + " · " + h.title, 100)
+            label = short(subject.name + " · " + journal.task_label(h), 100)
             if not h.description.strip() and h.id in attached:
                 label += " · условие в файле"
-            status = {
-                "assigned": "Не сдана",
-                "revision": "На доработке",
-                "submitted": "Ожидает проверки",
-                "checked": "Принята",
-                "cancelled": "Отменена",
-            }[h.status]
+            status = journal.acceptance_label(h)
             if h.assigned_on == today and h.status in {"assigned", "revision"}:
                 status = "Новое · " + status
             groups.setdefault(caption, []).append((label, due_labels[h.id], status))
@@ -117,8 +111,8 @@ async def page(
         ]
 
     title = {
-        "active": "Мои ближайшие домашки",
-        "debts": "Долги",
+        "active": "Мои ближайшие задания",
+        "debts": "Срок прошёл · ещё не принято",
         "submitted": "На проверке",
         "archive": "Архив домашних заданий",
     }[section]
@@ -142,7 +136,7 @@ async def page(
             ui.button(
                 ("✓ " if section == name else "") + f"{label} · {len(grouped[name])}", link(name)
             )
-            for name, label in (("active", "Ближайшие"), ("debts", "Долги"))
+            for name, label in (("active", "Ближайшие"), ("debts", "Срок прошёл"))
         ],
         [
             ui.button(
@@ -173,15 +167,16 @@ async def page(
         rows.append(nav)
     summary = {
         "active": "Сначала задания на сегодня, затем ближайшие сроки. "
-        "Просроченные задания — в «Долги», без срока — в конце.",
-        "debts": "Задания с прошедшим сроком. Они сохраняются здесь до сдачи или отмены.",
+        "Задания с прошедшим сроком — отдельно, без срока — в конце.",
+        "debts": "Задания с прошедшим сроком. "
+        "Принятие отмечает преподаватель; загрузка не обязательна.",
         "submitted": "Работы отправлены учителю и ожидают проверки.",
         "archive": "Принятые и отменённые задания.",
     }[section]
     if not items:
         summary = {
-            "active": "Ближайших домашних заданий пока нет. Просроченные можно открыть в «Долги».",
-            "debts": "Долгов нет.",
+            "active": "Ближайших заданий пока нет. Откройте раздел «Срок прошёл».",
+            "debts": "Незакрытых заданий с прошедшим сроком нет.",
             "submitted": "Работ на проверке нет.",
             "archive": "Архив пока пуст.",
         }[section]

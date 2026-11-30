@@ -1,6 +1,6 @@
 # Teacher and Family Learning Bot
 
-Students start with **Мои ближайшие домашки**, a full-width button and a deadline-sorted
+Students start with **Мои ближайшие задания**, a full-width button and a deadline-sorted
 to-do list. Deadlines are resolved from linked/moved lessons before sorting and paging;
 submitted work has a separate tab. Materials and submission actions are available directly
 from each list entry. The owner also has **Все уроки сегодня** for both children's full day,
@@ -14,6 +14,45 @@ their own course resources, and children/parents can read resources for their su
 Teachers with family homework read access can also read other course resources. Files
 remain Telegram file IDs; the application never downloads them. Removing a material
 archives its entry. Subjects with remaining materials stay accessible after course archival.
+
+Subject cards and course cards now include **Что прошли**, **Программа**, **Итоги месяца**
+and **Проверочные**. A teacher records actual lesson outcomes separately from a planned
+topic or presentation. Outcomes retain the date taught, observations and the next step.
+Program topics are explicitly linked as started or covered; calendar dates never mark
+them complete. Summaries count assignments issued in the selected month, with their
+current acceptance state. Different teachers' courses have separate histories and plans.
+
+**Принять** closes homework directly, including work checked orally or in private chat;
+uploading to the bot is optional. Acceptance records the teacher and time. Revision,
+reopening, cancellation reasons and grades have append-only history. Versioned buttons
+reject stale decisions, including after a new student upload. **Ревизия** lists unresolved
+work without assuming that a missing acceptance means the child did not do it. Existing
+supervision notes hold revision conclusions independently of assignment acceptance.
+
+Assessments reuse assignment files, deadlines, acceptance and correction. They add
+covered topics, classroom/home mode, optional Russian 2–5 grades and optional point scores.
+Classroom assessments appear in their lesson without acquiring a homework deadline.
+Retakes link to the previous work without replacing its results. Grades and acceptance
+are independent.
+
+Materials can be categorized, dated and attached to lessons. Upload files directly to
+the bot's private chat: no channel is required. Family and teacher-only access applies
+to lists, direct cards, search and file delivery. A newer private version does not hide
+the last family-visible version. Replacement files retain the previous version.
+
+Approved teaching metadata can be imported transactionally and idempotently with:
+
+```bash
+python -m scripts.import_journal /secure/path/journal.json
+python -m scripts.import_journal /secure/path/journal.json --apply
+```
+
+The first command previews and rolls back its transaction. `JournalBundle` in
+`app/services/journal_import.py` defines the format. Files must already have Telegram
+file IDs; importing metadata never sends messages or downloads media. Repeat imports
+preserve subsequent manual edits. Keep personal bundles and file-ID caches outside Git.
+The journal migration is additive. Roll back with the prior application image while
+retaining the schema and new records; its downgrade is deliberately blocked.
 
 Live lesson theory and questions reuse the student's rendered HTML, including Python code
 and formatted answer options; interactive buttons are represented by bracketed labels.
@@ -57,8 +96,8 @@ use native Telegram Rich Message tables (`sendRichMessage`, compact Rich HTML ta
 Owners and teachers have **Сегодня** and **Мои занятия на неделю** at the top of the root
 keyboard. The owner's day includes completed/past lessons by default. The personal week
 is one chronological table across both children, with no child picker and a strict course
-teacher filter. It includes attendance, homework presence and submission (including
-partial submission). Lesson homework and its counters select tasks by their effective
+teacher filter. It includes attendance, assignment presence and teacher acceptance (including
+partial acceptance). Lesson homework and its counters select tasks by their effective
 deadline, independently of the lesson where the task was created. Cancelled assignments
 do not count. Teachers can separately inspect issued tasks under the lesson's history.
 **Мои курсы** also filters ownership for admins; the general course/lesson creation tools

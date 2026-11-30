@@ -10,7 +10,6 @@ from sqlalchemy import ColumnElement, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database.base import utcnow
 from app.database.crm_models import (
     AccountStudent,
     BillingAccount,
@@ -668,7 +667,8 @@ async def homework_for_lessons(
                 and h.course_id == v.course.id
                 and due_day == lesson.scheduled_date
             )
-            if (include_issued and issued) or bound or dated:
+            classroom = issued and h.kind == "assessment" and h.assessment_mode == "lesson"
+            if (include_issued and issued) or bound or dated or classroom:
                 result[lesson.id].append(h)
     return result
 
@@ -1203,6 +1203,7 @@ async def submit_homework(
             HomeworkAttachment(homework_id=homework.id, submission_id=submission.id, **attachment)
         )
     homework.status = "submitted"
+    homework.review_version += 1
     await event(session, actor, "homework", homework.id, "Ученик сдал работу.", subject.student_id)
     return submission
 
@@ -1237,6 +1238,7 @@ async def mark_homework_submitted(
         )
     )
     homework.status = "submitted"
+    homework.review_version += 1
     await event(session, actor, "homework", homework.id, "Преподаватель отметил сдачу.")
 
 
@@ -1252,31 +1254,18 @@ async def review_homework(
     homework = await require_homework(session, actor, homework_id, lock=True)
     if homework.status == "cancelled":
         raise ValueError("Задание отменено.")
-    if feedback is None:
-        if not accepted or homework.status not in {"submitted", "checked"}:
-            raise ValueError("Сначала отметьте сдачу работы.")
-        if homework.status == "checked":
-            return
-    elif not feedback.strip():
-        raise ValueError("Напишите результат проверки.")
     submission = await _latest_homework_submission(session, homework.id)
-    if (submission.id if submission else None) != submission_id or (
-        feedback is not None and submission is None
-    ):
+    if (submission.id if submission else None) != submission_id:
         raise ValueError("Открыта старая попытка. Проверьте последнюю работу.")
-    verdict = "accepted" if accepted else "revision"
-    if submission is not None:
-        submission.status = verdict
-        submission.reviewed_by_id, submission.reviewed_at = actor.id, utcnow()
-        if feedback is not None:
-            submission.feedback = feedback
-    homework.status = "checked" if accepted else "revision"
-    await event(
+    from app.services.journal import review_assignment
+
+    await review_assignment(
         session,
         actor,
-        "homework",
         homework_id,
-        "Работа принята." if accepted else "Работа возвращена на доработку.",
+        "accepted" if accepted else "revision",
+        expected_version=homework.review_version,
+        feedback=feedback,
     )
 
 
