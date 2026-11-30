@@ -19,6 +19,24 @@ async def get_user(session: AsyncSession, telegram_user_id: int) -> User | None:
     return result
 
 
+async def enter_personal_study(session: AsyncSession, user: User, topic_id: str) -> None:
+    defaults = await session.get(ClassSettings, 1)
+    if defaults is None:
+        raise RuntimeError("class settings have not been initialized")
+    if await session.get(StudentSettings, user.id) is None:
+        session.add(
+            StudentSettings(
+                user_id=user.id,
+                reminders_enabled=False,
+                days_mask="OFF",
+                local_hour=defaults.default_local_hour,
+                timezone=defaults.timezone,
+            )
+        )
+    user.selected_topic_id = topic_id
+    user.study_mode = True
+
+
 async def ensure_initial_records(session: AsyncSession, settings: Settings) -> None:
     class_settings = await session.get(ClassSettings, 1)
     if class_settings is None:
@@ -78,6 +96,10 @@ async def create_student(
             timezone=class_settings.timezone,
         )
     )
+    from app.services.crm import ensure_student_workspace
+
+    await session.flush()
+    await ensure_student_workspace(session, user, class_settings.timezone)
     return user
 
 

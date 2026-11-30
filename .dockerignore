@@ -9,4 +9,8 @@ __pycache__
 .ruff_cache
 .coverage
 htmlcov
+*.dump
+*.backup
+backups
+.crm-data
 

@@ -47,8 +47,9 @@ def test_content_catalog_and_keyboards() -> None:
     with pytest.raises(KeyError):
         catalog.get("missing")
     menu = main_menu(TimesTablesModule())
-    assert len(menu.keyboard) == 3
+    assert len(menu.keyboard) == 4
     assert menu.keyboard[0][0].text == "▶️ Тренировка"
+    assert menu.keyboard[3][0].text == "🏠 Главное меню"
     teacher_menu = main_menu(TimesTablesModule(), teacher_mode=True)
     assert teacher_menu.keyboard[-1][0].text == TEACHER_MENU_LABEL
     grid = table_grid("table")

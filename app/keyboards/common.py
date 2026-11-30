@@ -32,6 +32,7 @@ def main_menu(topic: TopicModule, *, teacher_mode: bool = False) -> ReplyKeyboar
         (topic.content("menu.tests"), topic.content("menu.daily")),
         (topic.content("menu.progress"), topic.content("menu.settings")),
     ]
+    rows.append(("🏠 Главное меню", "Предметы"))
     if teacher_mode:
         rows.append((TEACHER_MENU_LABEL,))
     return ReplyKeyboardMarkup(

@@ -25,10 +25,12 @@ from app.services.users import get_user, touch_user
 
 
 async def actor(session: AsyncSession, message: Message) -> User | None:
-    if message.from_user is None:
+    if message.from_user is None or message.chat.type != "private":
         return None
     user = await get_user(session, message.from_user.id)
-    if user and user.is_active:
+    if not user or not user.is_active:
+        return None
+    if user:
         touch_user(
             user,
             message.chat.id,
@@ -39,8 +41,12 @@ async def actor(session: AsyncSession, message: Message) -> User | None:
 
 
 async def callback_actor(session: AsyncSession, callback: CallbackQuery) -> User | None:
+    if not callback.message or callback.message.chat.type != "private":
+        return None
     user = await get_user(session, callback.from_user.id)
-    if user and user.is_active and callback.message:
+    if not user or not user.is_active:
+        return None
+    if user:
         touch_user(
             user,
             callback.message.chat.id,
@@ -138,6 +144,8 @@ async def send_question(
                 question,
                 practice_session,
                 daily=daily,
+                rendered_html=prompt,
+                keyboard=keyboard,
             )
             await mirror_photo(
                 bot,
@@ -151,7 +159,9 @@ async def send_question(
         except TelegramAPIError:
             prompt = f"{escape(str(media['fallback_text']))}\n\n{prompt}"
     await message.answer(prompt, reply_markup=keyboard)
-    await mirror_question(bot, app, question, practice_session, daily=daily)
+    await mirror_question(
+        bot, app, question, practice_session, daily=daily, rendered_html=prompt, keyboard=keyboard
+    )
 
 
 def next_keyboard(question: Question, app: Application) -> InlineKeyboardMarkup:

@@ -1,22 +1,23 @@
 from aiogram import F, Router
 from aiogram.filters import CommandStart
 from aiogram.filters.command import CommandObject
+from aiogram.fsm.context import FSMContext
 from aiogram.types import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
     Message,
-    ReplyKeyboardRemove,
 )
 
 from app.bot import Application
-from app.handlers.common import show_main_menu
 from app.services.users import create_student, get_user, touch_user
 
 router = Router(name="start")
 
 
 @router.message(CommandStart())
-async def start(message: Message, command: CommandObject, app: Application) -> None:
+async def start(
+    message: Message, command: CommandObject, app: Application, state: FSMContext | None = None
+) -> None:
+    if state:
+        await state.clear()
     if message.chat.type != "private":
         await message.answer(app.text("private_only", app.settings.default_topic_id))
         return
@@ -31,22 +32,13 @@ async def start(message: Message, command: CommandObject, app: Application) -> N
                 message.from_user.first_name,
                 message.from_user.username,
             )
-            if user.role == "admin" and not user.study_mode:
-                from app.handlers.admin import admin_keyboard
+            from app.crm.ui import home
 
-                await message.answer("Teacher profile", reply_markup=ReplyKeyboardRemove())
-                await message.answer(
-                    app.content.get("admin.title"), reply_markup=admin_keyboard(app)
-                )
-                return
-            await show_main_menu(
-                message,
-                app,
-                user.selected_topic_id,
-                "returning",
-                user.id,
-                teacher_mode=user.role == "admin",
-            )
+            user.study_mode = False
+            await home(message, app, user)
+            return
+        if user and user.role != "student":
+            await message.answer("Доступ отключён. Обратитесь к владельцу бота.")
             return
         argument = command.args or ""
         valid = argument.startswith("join_") and await app.invitations.validate(
@@ -62,32 +54,9 @@ async def start(message: Message, command: CommandObject, app: Application) -> N
             first_name=message.from_user.first_name,
             username=message.from_user.username,
         )
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=app.text("onboarding.quick", user.selected_topic_id),
-                    callback_data="pm:quick",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=app.text("onboarding.reminders", user.selected_topic_id),
-                    callback_data="m:settings",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=app.text("onboarding.menu", user.selected_topic_id),
-                    callback_data="m:menu",
-                )
-            ],
-        ]
-    )
-    await message.answer(
-        app.text("welcome", user.selected_topic_id, name=user.display_name),
-        reply_markup=keyboard,
-    )
+    from app.crm.ui import home
+
+    await home(message, app, user)
 
 
 @router.message(F.chat.type != "private")

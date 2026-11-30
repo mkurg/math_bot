@@ -17,16 +17,18 @@ from app.keyboards.questions import answer_choices_text, answer_keyboard
 from app.services.daily import prepare_daily_question
 from app.services.question_formatting import render_question_prompt
 from app.services.reminders import day_matches
+from app.workers.lesson_prompts import deliver_lesson_prompts
 
 logger = logging.getLogger(__name__)
 
 
 async def run_daily_worker(bot: Bot, app: Application, stop: asyncio.Event) -> None:
     while not stop.is_set():
-        try:
-            await deliver_due(bot, app)
-        except Exception:
-            logger.exception("daily worker iteration failed")
+        for deliver in (deliver_lesson_prompts, deliver_due):
+            try:
+                await deliver(bot, app)
+            except Exception:
+                logger.exception("%s failed", deliver.__name__)
         try:
             await asyncio.wait_for(stop.wait(), timeout=60)
         except TimeoutError:
@@ -43,7 +45,7 @@ async def deliver_due(bot: Bot, app: Application, now: datetime | None = None) -
                 .where(
                     or_(
                         User.role == "student",
-                        and_(User.role == "admin", User.study_mode.is_(True)),
+                        and_(User.role.in_(("admin", "teacher")), User.study_mode.is_(True)),
                     ),
                     User.is_active.is_(True),
                 )

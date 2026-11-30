@@ -46,7 +46,13 @@ class User(TimestampMixin, Base):
         foreign_keys="StudentSettings.user_id",
     )
 
-    __table_args__ = (CheckConstraint("role IN ('student', 'admin')", name="valid_role"),)
+    @property
+    def can_study(self) -> bool:
+        return self.role == "student" or (self.role in {"admin", "teacher"} and self.study_mode)
+
+    __table_args__ = (
+        CheckConstraint("role IN ('student', 'admin', 'parent', 'teacher')", name="valid_role"),
+    )
 
 
 class StudentSettings(Base):
@@ -136,6 +142,7 @@ class PracticeSession(TimestampMixin, Base):
 
     __table_args__ = (
         CheckConstraint("session_kind IN ('practice', 'test')", name="valid_session_kind"),
+        Index("ix_sessions_user_topic_completed", "user_id", "topic_id", "completed_at"),
         CheckConstraint(
             "status IN ('active', 'completed', 'abandoned', 'expired')",
             name="valid_session_status",
@@ -171,6 +178,8 @@ class Question(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(16), default="pending")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
+    __table_args__ = (Index("ix_questions_user_topic", "user_id", "topic_id"),)
+
 
 class Attempt(TimestampMixin, Base):
     __tablename__ = "attempts"
@@ -185,7 +194,10 @@ class Attempt(TimestampMixin, Base):
     response_time_ms: Mapped[int] = mapped_column(Integer)
     source: Mapped[str] = mapped_column(String(16))
 
-    __table_args__ = (UniqueConstraint("question_id", "user_id"),)
+    __table_args__ = (
+        UniqueConstraint("question_id", "user_id"),
+        Index("ix_attempts_user_topic_created", "user_id", "topic_id", "created_at"),
+    )
 
 
 class DailyDelivery(Base):
@@ -201,4 +213,12 @@ class DailyDelivery(Base):
     answered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_code: Mapped[str | None] = mapped_column(Text)
 
-    __table_args__ = (UniqueConstraint("user_id", "local_date"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "topic_id", "local_date", name="uq_daily_deliveries_user_topic_date"
+        ),
+    )
+
+
+# Register the additive CRM tables for Alembic and metadata-based test databases.
+from app.database import crm_models as crm_models  # noqa: E402

@@ -222,14 +222,10 @@ def test_catalog_exposes_every_task_in_curriculum_order_without_unlocks() -> Non
 
 def test_regular_practice_tries_other_code_format_after_an_attempt() -> None:
     module = PythonFoundationsModule()
-    first = module.session_blueprint(
-        "quick", 1, {}, {"focus_skill": "PY.EXEC.ORDER"}, Random(1)
-    )
+    first = module.session_blueprint("quick", 1, {}, {"focus_skill": "PY.EXEC.ORDER"}, Random(1))
     assert first == (("PY.EXEC.ORDER", "predict"),)
     attempted = {
-        "PY.EXEC.ORDER": MasteryState(
-            "PY.EXEC.ORDER", state={"attempted_types": ["predict"]}
-        )
+        "PY.EXEC.ORDER": MasteryState("PY.EXEC.ORDER", state={"attempted_types": ["predict"]})
     }
     second = module.session_blueprint(
         "quick", 1, attempted, {"focus_skill": "PY.EXEC.ORDER"}, Random(1)

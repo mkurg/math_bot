@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -15,6 +16,7 @@ class Settings(BaseSettings):
     admin_telegram_id: int = Field(gt=0)
     database_url: str
     default_timezone: str = "Europe/Zurich"
+    calendar_week_a_start: date = date(2026, 11, 9)
     default_reminder_hour: int = Field(default=17, ge=7, le=20)
     default_reminder_days: str = "DAILY"
     enabled_topic_ids: str = "times_tables"

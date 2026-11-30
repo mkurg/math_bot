@@ -36,6 +36,7 @@ from tests.test_integration import settings as integration_settings
 def fake_message(telegram_id: int, bot: AsyncMock | None = None) -> Message:
     bot = bot or AsyncMock()
     value = SimpleNamespace(
+        message_id=1,
         from_user=SimpleNamespace(
             id=telegram_id,
             first_name="Student",
@@ -45,6 +46,7 @@ def fake_message(telegram_id: int, bot: AsyncMock | None = None) -> Message:
         bot=bot,
         answer=AsyncMock(),
         answer_photo=AsyncMock(),
+        answer_document=AsyncMock(),
         edit_reply_markup=AsyncMock(),
     )
     return cast(Message, value)
@@ -112,7 +114,7 @@ async def test_student_menu_practice_question_and_daily_handlers(
         for call in cast(AsyncMock, message.answer).await_args_list
         if call.args and isinstance(call.args[0], str)
     ]
-    assert any("Выбери занятие" in text for text in rendered_messages)
+    assert any("Мой учебный день" in text for text in rendered_messages)
     assert any("Мой прогресс" in text for text in rendered_messages)
     practice_call = next(
         call
@@ -362,7 +364,7 @@ async def test_numeral_student_pad_hint_menus_and_admin_assignment(
     await test_handlers.test_menu(message, app)
     assert cast(AsyncMock, message.answer).await_count == 4
     menu_markup = cast(AsyncMock, message.answer).await_args_list[0].kwargs["reply_markup"]
-    assert menu_markup.keyboard[0][1].text == "🧭 Learn"
+    assert menu_markup.keyboard[0][0].text == "Мои ближайшие домашки"
     practice_markup = cast(AsyncMock, message.answer).await_args_list[1].kwargs["reply_markup"]
     tier_labels = [row[0].text for row in practice_markup.inline_keyboard[:3]]
     assert tier_labels == [
@@ -440,7 +442,7 @@ async def test_russian_algebra_theory_reply_button_opens_all_units(
     assert "📚 Теория" in learning.LEARNING_MENU_LABELS
     await menu.menu_command(message, app)
     main_markup = cast(AsyncMock, message.answer).await_args_list[0].kwargs["reply_markup"]
-    assert main_markup.keyboard[0][1].text == "📚 Теория"
+    assert main_markup.keyboard[0][0].text == "Мои ближайшие домашки"
 
     await learning.learning_menu(message, app)
     theory_call = cast(AsyncMock, message.answer).await_args_list[1]
@@ -522,19 +524,19 @@ async def test_python_catalog_opens_late_tasks_for_student_without_unlocks(
     message = fake_message(student.telegram_user_id, bot)
 
     await practice.show_practice(message, app, "python_foundations")
-    menu_markup = cast(AsyncMock, message.answer).await_args.kwargs["reply_markup"]
+    menu_call = cast(AsyncMock, message.answer).await_args
+    assert menu_call is not None
+    menu_markup = menu_call.kwargs["reply_markup"]
     assert any(
-        button.callback_data == "pc:0"
-        for row in menu_markup.inline_keyboard
-        for button in row
+        button.callback_data == "pc:0" for row in menu_markup.inline_keyboard for button in row
     )
-    await practice.catalog_page(
-        fake_callback(message, "pc:6", student.telegram_user_id, bot), app
-    )
+    await practice.catalog_page(fake_callback(message, "pc:6", student.telegram_user_id, bot), app)
     await practice.catalog_skill(
         fake_callback(message, "ps:52", student.telegram_user_id, bot), app
     )
-    skill_markup = cast(AsyncMock, message.answer).await_args.kwargs["reply_markup"]
+    skill_call = cast(AsyncMock, message.answer).await_args
+    assert skill_call is not None
+    skill_markup = skill_call.kwargs["reply_markup"]
     assert {row[0].callback_data for row in skill_markup.inline_keyboard[:3]} == {
         "pq:52:recognize",
         "pq:52:predict",
@@ -545,9 +547,7 @@ async def test_python_catalog_opens_late_tasks_for_student_without_unlocks(
     )
     async with db_sessions() as session:
         question = await session.scalar(
-            select(Question).where(
-                Question.user_id == student.id, Question.status == "pending"
-            )
+            select(Question).where(Question.user_id == student.id, Question.status == "pending")
         )
         assert question is not None
         assert question.skill_key == "GAME.CRITICAL_COUNTER"

@@ -12,3 +12,7 @@ dist/
 build/
 *.egg-info/
 .DS_Store
+*.dump
+*.backup
+backups/
+.crm-data/

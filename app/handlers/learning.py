@@ -130,7 +130,9 @@ async def learning_unit(callback: CallbackQuery, app: Application) -> None:
         user.id,
         "theory",
         f"Теория: {view.title}",
-        view.body,
+        text,
+        body_html=True,
+        keyboard=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
 

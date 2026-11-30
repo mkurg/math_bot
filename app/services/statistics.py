@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import distinct, func, select
+from sqlalchemy import Integer, cast, distinct, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.topics.contracts import Metric, ProgressItem, TopicProgressView
@@ -44,14 +44,17 @@ async def user_metrics(
             Attempt.created_at >= since,
         )
     )
-    hint_payloads = (
-        await session.scalars(
-            select(Question.prompt_payload)
+    hints = (
+        await session.scalar(
+            select(
+                func.coalesce(
+                    func.sum(cast(Question.prompt_payload["hint_count"].astext, Integer)), 0
+                )
+            )
             .join(Attempt, Attempt.question_id == Question.id)
             .where(Attempt.user_id == user_id, Attempt.topic_id == topic_id)
         )
-    ).all()
-    hints = sum(int(payload.get("hint_count", 0)) for payload in hint_payloads)
+    ) or 0
     daily = await session.scalar(
         select(func.count(DailyDelivery.id)).where(
             DailyDelivery.user_id == user_id,
@@ -72,17 +75,23 @@ async def user_metrics(
 async def progress_for_user(
     session: AsyncSession, registry: TopicRegistry, user: User
 ) -> TopicProgressView:
-    mastery = await load_mastery(session, user.id, user.selected_topic_id)
-    metrics = await user_metrics(session, user.id, user.selected_topic_id)
-    topic = registry.get(user.selected_topic_id)
+    return await progress_for_topic(session, registry, user.id, user.selected_topic_id)
+
+
+async def progress_for_topic(
+    session: AsyncSession, registry: TopicRegistry, user_id: int, topic_id: str
+) -> TopicProgressView:
+    mastery = await load_mastery(session, user_id, topic_id)
+    metrics = await user_metrics(session, user_id, topic_id)
+    topic = registry.get(topic_id)
     view = topic.progress_view(mastery, metrics)
     definitions = {item.test_id: item for item in topic.test_definitions()}
     recent_sessions = (
         await session.scalars(
             select(PracticeSession)
             .where(
-                PracticeSession.user_id == user.id,
-                PracticeSession.topic_id == user.selected_topic_id,
+                PracticeSession.user_id == user_id,
+                PracticeSession.topic_id == topic_id,
                 PracticeSession.session_kind == "test",
                 PracticeSession.status == "completed",
             )

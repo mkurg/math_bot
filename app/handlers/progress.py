@@ -81,5 +81,7 @@ async def progress(message: Message, app: Application) -> None:
         user.id,
         "progress",
         "Ученик открыл свой прогресс",
-        rendered.replace("<b>", "").replace("</b>", ""),
+        rendered,
+        body_html=True,
+        keyboard=reply_markup,
     )

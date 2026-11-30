@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import Select, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database.crm_models import Course, MaterialAttachment, SubjectMaterial
+from app.database.models import User
+from app.services import crm
+
+
+async def visible_query(
+    session: AsyncSession, actor: User, subject_id: int
+) -> Select[tuple[SubjectMaterial]]:
+    ss = await crm.require_subject(session, actor, subject_id, read_only=True)
+    query = select(SubjectMaterial).where(
+        SubjectMaterial.subject_id == subject_id, SubjectMaterial.is_active.is_(True)
+    )
+    if actor.role == "teacher" and not await crm.can_read_family_homework(
+        session, actor, ss.student_id
+    ):
+        query = query.where(
+            or_(
+                SubjectMaterial.course_id.is_(None),
+                SubjectMaterial.course_id.in_(
+                    select(Course.id).where(Course.teacher_user_id == actor.id)
+                ),
+            )
+        )
+    return query
+
+
+async def require_material(
+    session: AsyncSession, actor: User, ident: int, *, manage: bool = False
+) -> SubjectMaterial:
+    item = await session.get(SubjectMaterial, ident)
+    if not item:
+        raise crm.AccessDenied("Материал недоступен.")
+    query = await visible_query(session, actor, item.subject_id)
+    if not await session.scalar(query.where(SubjectMaterial.id == ident)):
+        raise crm.AccessDenied("Материал недоступен.")
+    if manage:
+        crm.require_staff(actor)
+        if actor.role == "teacher":
+            if item.course_id is None:
+                raise crm.AccessDenied("Общие материалы предмета меняет владелец бота.")
+            await crm.require_course(session, actor, item.course_id)
+    return item
+
+
+async def create_material(
+    session: AsyncSession,
+    actor: User,
+    subject_id: int,
+    title: str,
+    description: str,
+    attachments: list[dict[str, Any]],
+    course_id: int | None = None,
+) -> SubjectMaterial:
+    crm.require_staff(actor)
+    await crm.require_subject(session, actor, subject_id)
+    if actor.role == "teacher" and course_id is None:
+        raise crm.AccessDenied("Выберите свой курс для материала.")
+    if course_id is not None:
+        course = await crm.require_course(session, actor, course_id)
+        if course.subject_id != subject_id or not course.is_active:
+            raise crm.AccessDenied("Курс недоступен для этого предмета.")
+    if not title.strip() or len(title) > 200 or len(description) > 12000:
+        raise ValueError("Укажите название до 200 символов и описание до 12000.")
+    if not description.strip() and not attachments:
+        raise ValueError("Добавьте текст, ссылку или файл.")
+    if len(attachments) > 20:
+        raise ValueError("За один раз можно добавить до 20 файлов.")
+    for a in attachments:
+        if (
+            a.get("kind") not in {"photo", "document"}
+            or not isinstance(a.get("file_id"), str)
+            or not 1 <= len(a["file_id"]) <= 512
+        ):
+            raise ValueError("Некорректный файл.")
+    item = SubjectMaterial(
+        subject_id=subject_id,
+        course_id=course_id,
+        author_id=actor.id,
+        title=title.strip(),
+        description=description,
+    )
+    session.add(item)
+    await session.flush()
+    for a in attachments:
+        session.add(
+            MaterialAttachment(
+                material_id=item.id,
+                file_id=a["file_id"],
+                kind=a["kind"],
+                filename=str(a.get("filename", ""))[:256],
+            )
+        )
+    await crm.event(session, actor, "material", item.id, "Добавлен материал предмета.")
+    return item
+
+
+async def archive_material(session: AsyncSession, actor: User, ident: int) -> None:
+    item = await require_material(session, actor, ident, manage=True)
+    item.is_active = False
+    await crm.event(
+        session, actor, "material", item.id, "Материал убран из списка. Файлы сохранены."
+    )

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from html import escape
 from typing import cast
 
@@ -14,22 +13,20 @@ from aiogram.types import (
     Message,
     ReplyKeyboardRemove,
 )
-from sqlalchemy import delete, select, update
+from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
 
 from app.bot import Application
 from app.database.models import (
     ClassSettings,
-    DailyDelivery,
     PracticeSession,
-    Question,
     StudentSettings,
     User,
 )
 from app.handlers.common import actor, callback_actor, show_main_menu
 from app.handlers.progress import render_progress
 from app.handlers.settings import FREQUENCIES
-from app.services.live_lessons import notify_student_live_status
+from app.services.live_lessons import notify_student_live_status, replay_live_context
 from app.services.statistics import (
     difficult_skills,
     group_metrics,
@@ -38,6 +35,7 @@ from app.services.statistics import (
     topic_group_metrics,
     user_metrics,
 )
+from app.services.users import enter_personal_study
 
 router = Router(name="admin")
 
@@ -165,42 +163,7 @@ async def choose_self_topic(callback: CallbackQuery, app: Application) -> None:
         own_user = await session.get(User, admin.id, with_for_update=True)
         if not own_user or not is_admin(own_user, app):
             return
-        defaults = await session.get(ClassSettings, 1)
-        if defaults is None:
-            raise RuntimeError("class settings have not been initialized")
-        if await session.get(StudentSettings, own_user.id) is None:
-            session.add(
-                StudentSettings(
-                    user_id=own_user.id,
-                    reminders_enabled=False,
-                    days_mask="OFF",
-                    local_hour=defaults.default_local_hour,
-                    timezone=defaults.timezone,
-                )
-            )
-        if own_user.selected_topic_id != topic_id:
-            now = datetime.now(UTC)
-            await session.execute(
-                update(PracticeSession)
-                .where(
-                    PracticeSession.user_id == own_user.id,
-                    PracticeSession.status == "active",
-                )
-                .values(status="abandoned", completed_at=now)
-            )
-            await session.execute(
-                update(Question)
-                .where(Question.user_id == own_user.id, Question.status == "pending")
-                .values(status="expired")
-            )
-            await session.execute(
-                delete(DailyDelivery).where(
-                    DailyDelivery.user_id == own_user.id,
-                    DailyDelivery.status.in_(("pending", "sent", "failed")),
-                )
-            )
-            own_user.selected_topic_id = topic_id
-        own_user.study_mode = True
+        await enter_personal_study(session, own_user, topic_id)
     await show_main_menu(
         callback.message,
         app,
@@ -306,13 +269,7 @@ async def toggle_live_lesson(callback: CallbackQuery, app: Application) -> None:
     )
     if enable:
         if context:
-            snapshot = app.content.get(
-                "admin.live.snapshot",
-                title=str(context.get("title", "")),
-                body=str(context.get("body", "")),
-            )
-            for chunk in _message_chunks(snapshot):
-                await callback.message.answer(chunk, parse_mode=None)
+            await replay_live_context(callback.bot, app.settings.admin_telegram_id, context)
         else:
             await callback.message.answer(app.content.get("admin.live.waiting"))
 
@@ -595,27 +552,26 @@ async def set_student_topic(callback: CallbackQuery, app: Application) -> None:
     if not 0 <= index < len(topics):
         return
     topic_id = topics[index].metadata.topic_id
-    now = datetime.now(UTC)
     async with app.sessions() as session, session.begin():
         student = await session.get(User, student_id, with_for_update=True)
         if not student or student.role != "student":
             return
-        await session.execute(
-            update(PracticeSession)
-            .where(PracticeSession.user_id == student.id, PracticeSession.status == "active")
-            .values(status="abandoned", completed_at=now)
+        from app.database.crm_models import StudentSubject, SubjectModule
+        from app.services.crm import ensure_subject
+
+        assignment = await session.scalar(
+            select(SubjectModule)
+            .join(StudentSubject, StudentSubject.id == SubjectModule.subject_id)
+            .where(StudentSubject.student_id == student.id, SubjectModule.topic_id == topic_id)
+            .limit(1)
         )
-        await session.execute(
-            update(Question)
-            .where(Question.user_id == student.id, Question.status == "pending")
-            .values(status="expired")
-        )
-        await session.execute(
-            delete(DailyDelivery).where(
-                DailyDelivery.user_id == student.id,
-                DailyDelivery.status.in_(("pending", "sent", "failed")),
+        if assignment:
+            assignment.enabled = True
+        else:
+            subject = await ensure_subject(
+                session, student.id, "programming" if topic_id == "python_foundations" else "math"
             )
-        )
+            session.add(SubjectModule(subject_id=subject.id, topic_id=topic_id))
         student.selected_topic_id = topic_id
     await callback.message.answer(
         app.content.get(

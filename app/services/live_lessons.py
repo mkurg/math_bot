@@ -7,9 +7,12 @@ from typing import TYPE_CHECKING
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BufferedInputFile
+from aiogram.types import BufferedInputFile, InlineKeyboardMarkup
 
 from app.database.models import PracticeSession, Question, StudentSettings, User
+from app.keyboards.questions import answer_choices_text
+from app.services.question_formatting import render_question_prompt
+from app.services.telegram_html import button_labels, html_chunks
 
 if TYPE_CHECKING:
     from app.bot import Application
@@ -39,8 +42,8 @@ def _chunks(value: str, size: int = MAX_TELEGRAM_CHUNK) -> tuple[str, ...]:
 
 async def _safe_send(bot: Bot, chat_id: int, text: str) -> None:
     try:
-        for chunk in _chunks(text):
-            await bot.send_message(chat_id=chat_id, text=chunk)
+        for chunk in html_chunks(text):
+            await bot.send_message(chat_id=chat_id, text=chunk, parse_mode="HTML")
     except TelegramAPIError as exc:
         logger.warning("live lesson delivery failed: %s", type(exc).__name__)
 
@@ -52,10 +55,14 @@ async def record_live_event(
     event_type: str,
     title: str,
     body: str,
+    *,
+    body_html: bool = False,
+    keyboard: InlineKeyboardMarkup | None = None,
 ) -> None:
     """Persist the student's latest activity and mirror it when live mode is active."""
     now = datetime.now(UTC)
-    body = body[:MAX_CONTEXT_LENGTH]
+    body = body if body_html else body[:MAX_CONTEXT_LENGTH]
+    buttons = [[b.text for b in row] for row in keyboard.inline_keyboard] if keyboard else []
     async with app.sessions() as session, session.begin():
         student = await session.get(User, student_id)
         settings = await session.get(StudentSettings, student_id, with_for_update=True)
@@ -65,6 +72,8 @@ async def record_live_event(
             "event_type": event_type,
             "title": title,
             "body": body,
+            "body_format": "html" if body_html else "plain",
+            "buttons": buttons,
             "updated_at": now.isoformat(),
         }
         enabled = settings.live_lesson_enabled
@@ -72,7 +81,24 @@ async def record_live_event(
     if not enabled or bot is None:
         return
     header = f"🎥 Урок в реальном времени · {escape(student_name)}\n<b>{escape(title)}</b>"
-    await _safe_send(bot, app.settings.admin_telegram_id, f"{header}\n\n{escape(body)}")
+    display = body if body_html else escape(body)
+    if buttons:
+        display += "\n\n" + button_labels(buttons)
+    await _safe_send(bot, app.settings.admin_telegram_id, f"{header}\n\n{display}")
+
+
+async def replay_live_context(bot: Bot | None, chat_id: int, context: dict[str, object]) -> None:
+    if not bot or not context:
+        return
+    body = str(context.get("body", ""))
+    display = body if context.get("body_format") == "html" else escape(body)
+    raw_buttons = context.get("buttons", [])
+    if isinstance(raw_buttons, list):
+        buttons = [[str(b) for b in row] for row in raw_buttons if isinstance(row, list)]
+        if buttons:
+            display += "\n\n" + button_labels(buttons)
+    title = escape(str(context.get("title", "")))
+    await _safe_send(bot, chat_id, f"<b>Последний экран ученика · {title}</b>\n\n{display}")
 
 
 async def mirror_photo(
@@ -131,12 +157,11 @@ async def mirror_question(
     practice_session: PracticeSession | None,
     *,
     daily: bool,
+    rendered_html: str | None = None,
+    keyboard: InlineKeyboardMarkup | None = None,
 ) -> None:
-    prompt = str(question.prompt_payload.get("rendered_prompt", ""))
-    options = "\n".join(
-        f"{chr(ord('A') + index)}: {option.get('label', '')}"
-        for index, option in enumerate(question.options)
-    )
+    prompt = render_question_prompt(question.prompt_payload)
+    options = answer_choices_text(question)
     if daily:
         title = "Задание дня"
         position = ""
@@ -150,7 +175,16 @@ async def mirror_question(
     if options:
         body += f"\n\n{options}"
     body += position
-    await record_live_event(bot, app, question.user_id, "question", title, body)
+    await record_live_event(
+        bot,
+        app,
+        question.user_id,
+        "question",
+        title,
+        rendered_html if rendered_html is not None else body,
+        body_html=True,
+        keyboard=keyboard,
+    )
 
 
 def _answer_label(question: Question, answer: dict[str, object]) -> str:
@@ -166,18 +200,21 @@ async def mirror_answer(bot: Bot | None, app: Application, outcome: AnswerOutcom
     correct = _answer_label(question, question.correct_answer)
     verdict = "✅ Верно" if outcome.evaluation.is_correct else "🌱 Ошибка"
     body = (
-        f"{question.prompt_payload.get('rendered_prompt', '')}\n\n"
-        f"Ответ ученика: {selected}\n"
+        f"{render_question_prompt(question.prompt_payload)}\n\n"
+        f"{answer_choices_text(question)}\n\n"
+        f"Ответ ученика: <pre>{escape(selected)}</pre>\n"
         f"Результат: {verdict}\n"
-        f"Правильный ответ: {correct}\n\n"
-        f"{outcome.evaluation.feedback_payload.get('equation', '')}"
+        f"Правильный ответ: <pre>{escape(correct)}</pre>\n\n"
+        f"{escape(str(outcome.evaluation.feedback_payload.get('equation', '')))}"
     )
     if outcome.session:
         body += (
             f"\n\nОтвечено {outcome.session.answered_count} из "
             f"{outcome.session.planned_question_count}"
         )
-    await record_live_event(bot, app, question.user_id, "answer", "Ответ ученика", body)
+    await record_live_event(
+        bot, app, question.user_id, "answer", "Ответ ученика", body, body_html=True
+    )
 
 
 async def notify_student_live_status(

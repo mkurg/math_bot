@@ -25,7 +25,9 @@ async def prepare_daily_question(
     local_date = now.astimezone(ZoneInfo(settings.timezone)).date()
     existing = await session.scalar(
         select(DailyDelivery).where(
-            DailyDelivery.user_id == user.id, DailyDelivery.local_date == local_date
+            DailyDelivery.user_id == user.id,
+            DailyDelivery.topic_id == user.selected_topic_id,
+            DailyDelivery.local_date == local_date,
         )
     )
     if existing:

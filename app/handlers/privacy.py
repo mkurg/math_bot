@@ -13,7 +13,18 @@ router = Router(name="privacy")
 async def privacy(message: Message, app: Application) -> None:
     async with app.sessions() as session, session.begin():
         user = await actor(session, message)
-    await message.answer(app.text("privacy", user.selected_topic_id if user else None))
+    await message.answer(
+        "Бот хранит Telegram ID и имя, учебные ответы и прогресс, расписание, темы уроков, "
+        "домашние задания и проверки, отметки участников, ревизии и записи об оплате. "
+        "Фото и файлы передаются через Telegram; на сервере сохраняются их идентификаторы.\n\n"
+        "Ученик видит свои данные. Родитель видит только подключённых детей; расчёты доступны "
+        "плательщику и учителю. Ключи ответов и личные заметки учителя ученикам и родителям "
+        "не показываются. Учитель управляет доступом.\n\n"
+        "Ученик может удалить свой профиль и связанную учебную историю командой /delete_me. "
+        "Финансовый журнал семейного счёта остаётся у плательщика и учителя."
+        if user
+        else app.text("invite_required")
+    )
 
 
 @router.message(Command("delete_me"))

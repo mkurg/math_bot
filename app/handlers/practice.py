@@ -16,7 +16,7 @@ from app.handlers.common import actor, callback_actor, send_question
 from app.keyboards.common import table_grid
 from app.services.live_lessons import record_live_event
 from app.services.sessions import next_question, start_session
-from app.topics.python_foundations.module import CATALOG_PAGE_SIZE
+from app.topics.python_foundations.module import CATALOG_PAGE_SIZE as CATALOG_PAGE_SIZE
 from app.topics.python_foundations.questions import QUESTION_TYPES
 
 router = Router(name="practice")

@@ -27,6 +27,7 @@ from app.services.answers import (
     submit_constructed_answer,
 )
 from app.services.live_lessons import mirror_answer, record_live_event
+from app.services.question_formatting import render_question_prompt
 from app.services.sessions import next_question, start_session
 from app.services.statistics import progress_for_user
 from app.topics.python_foundations.module import CATALOG_PAGE_SIZE
@@ -181,7 +182,9 @@ async def show_hint(callback: CallbackQuery, app: Application) -> None:
         question.user_id,
         "hint",
         "Ученик открыл подсказку",
-        f"{question.prompt_payload.get('rendered_prompt', '')}\n\nПодсказка {used + 1}: {hint}",
+        f"{render_question_prompt(question.prompt_payload)}\n\n"
+        f"Подсказка {used + 1}: {escape(hint)}",
+        body_html=True,
     )
 
 
@@ -370,6 +373,8 @@ async def _session_summary(
         "session_summary",
         "Итог занятия",
         text,
+        body_html=True,
+        keyboard=keyboard,
     )
 
 
