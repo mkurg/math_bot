@@ -3,12 +3,13 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from sqlalchemy import Select, false, or_, select
+from sqlalchemy import Select, false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.crm_models import Course, Lesson, MaterialAttachment, SubjectMaterial
 from app.database.models import User
 from app.services import crm
+from app.services.attachments import ATTACHMENT_KINDS
 
 
 async def visible_query(
@@ -42,6 +43,30 @@ async def visible_query(
             )
         )
     return query
+
+
+async def current_query(
+    session: AsyncSession, actor: User, subject_id: int, *, lesson_id: int = 0
+) -> Select[tuple[SubjectMaterial]]:
+    visible = await visible_query(session, actor, subject_id)
+    newer = visible.with_only_columns(
+        SubjectMaterial.id, SubjectMaterial.previous_material_id
+    ).subquery()
+    query = visible.where(
+        ~select(newer.c.id).where(newer.c.previous_material_id == SubjectMaterial.id).exists()
+    )
+    if lesson_id:
+        query = query.where(SubjectMaterial.lesson_id == lesson_id)
+    return query
+
+
+async def category_counts(
+    session: AsyncSession, query: Select[tuple[SubjectMaterial]]
+) -> dict[str, int]:
+    records = await session.execute(
+        query.with_only_columns(SubjectMaterial.kind, func.count()).group_by(SubjectMaterial.kind)
+    )
+    return dict(records.tuples().all())
 
 
 async def require_material(
@@ -116,7 +141,7 @@ async def create_material(
         raise ValueError("За один раз можно добавить до 20 файлов.")
     for a in attachments:
         if (
-            a.get("kind") not in {"photo", "document"}
+            a.get("kind") not in ATTACHMENT_KINDS
             or not isinstance(a.get("file_id"), str)
             or not 1 <= len(a["file_id"]) <= 512
         ):

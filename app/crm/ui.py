@@ -12,7 +12,7 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
 )
-from sqlalchemy import select, true
+from sqlalchemy import func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot import Application
@@ -41,7 +41,8 @@ from app.database.crm_models import (
     SupervisionNote,
 )
 from app.database.models import User
-from app.services import crm, journal
+from app.services import attachments as media
+from app.services import crm, journal, materials
 
 PAGE_SIZE = 8
 NEXT_PAGE_SIZE = 24
@@ -76,7 +77,7 @@ LESSON_STATUSES = {
     "planned": "Запланировано",
     "completed": "Состоялось",
     "cancelled": "Отменено",
-    "missed": "Пропущено",
+    "missed": "Не состоялся",
     "unknown": "Не подтверждено",
 }
 HW_MARKS = {
@@ -119,11 +120,30 @@ def numbered_page(
     return rows
 
 
+def lesson_status_label(lesson: Lesson) -> str:
+    label = LESSON_STATUSES[lesson.status]
+    if lesson.status == "missed" and lesson.missed_reason:
+        reason = crm.MISSED_REASONS.get(lesson.missed_reason)
+        if reason:
+            label += f" · {reason.lower()}"
+    return label
+
+
+def lesson_calendar_label(lesson: Lesson, name: str, *, mark_completed: bool = True) -> str:
+    if lesson.status in {"missed", "cancelled"}:
+        name += f" ({lesson_status_label(lesson).lower()})"
+    elif lesson.status == "completed" and mark_completed:
+        name = "✓ " + name
+    if lesson.replaces_lesson_id:
+        name += " · замена"
+    return name
+
+
 def lesson_cells(v: crm.LessonView, number: int) -> tuple[str, ...]:
     lesson = v.lesson
     when = f"{DAYS[lesson.scheduled_date.weekday()]} {lesson.scheduled_date:%d.%m} "
     when += lesson_time_label(lesson)
-    status = LESSON_STATUSES[lesson.status]
+    status = lesson_status_label(lesson)
     if lesson.status == "planned":
         status = "Факт?" if lesson.scheduled_date < crm.local_today(lesson.timezone) else "План"
     if lesson.certainty != "confirmed":
@@ -133,7 +153,7 @@ def lesson_cells(v: crm.LessonView, number: int) -> tuple[str, ...]:
     return (
         str(number),
         when,
-        f"{v.student.name} · {v.subject.name}",
+        f"{v.student.name} · {v.subject.name}" + (" · замена" if lesson.replaces_lesson_id else ""),
         v.course.teacher_name,
         status,
     )
@@ -153,6 +173,35 @@ def lesson_time_label(item: Lesson | ScheduleRule) -> str:
     if item.lesson_number is not None:
         return f"урок {item.lesson_number}"
     return "время?"
+
+
+async def subject_material_rows(
+    session: AsyncSession, actor: User, subject_id: int, *, textbooks: bool = False
+) -> list[list[InlineKeyboardButton]]:
+    counts = await materials.category_counts(
+        session, await materials.current_query(session, actor, subject_id)
+    )
+    total = sum(counts.values())
+    rows = []
+    if total:
+        rows.append([button(f"Материалы предмета · {total}", f"c:materials:{subject_id}:0")])
+    books = counts.get("textbook", 0)
+    if textbooks and books:
+        label = "Учебник" if books == 1 else f"Учебники · {books}"
+        rows.append([button(label, f"c:materials:{subject_id}:0:textbook:0")])
+    return rows
+
+
+async def lesson_material_rows(
+    session: AsyncSession, actor: User, subject_id: int, lesson_id: int
+) -> list[list[InlineKeyboardButton]]:
+    counts = await materials.category_counts(
+        session, await materials.current_query(session, actor, subject_id, lesson_id=lesson_id)
+    )
+    total = sum(counts.values())
+    if not total:
+        return []
+    return [[button(f"Материалы урока · {total}", f"c:materials:{subject_id}:0:all:{lesson_id}")]]
 
 
 def button(label: str, data: str) -> InlineKeyboardButton:
@@ -439,9 +488,10 @@ async def subject_page(
         )
     ).all()
     allowed = {a.topic_id for a in assignments} if actor.role != "teacher" else set()
+    material_rows = await subject_material_rows(session, actor, subject_id, textbooks=True)
     rows = [
-        [button("Домашние задания", f"c:hwlist:{ss.student_id}:{subject_id}:0")],
-        [button("Материалы", f"c:materials:{subject_id}:0")],
+        [subject_homework_button(subject_id)],
+        *material_rows,
         [
             button("Что прошли", f"j:choose:{subject_id}:history"),
             button("Программа", f"j:choose:{subject_id}:program"),
@@ -464,6 +514,12 @@ async def subject_page(
     if actor.role == "teacher" and not family_read:
         course_query = course_query.where(Course.teacher_user_id == actor.id)
     courses = (await session.scalars(course_query.order_by(Course.id))).all()
+    if not material_rows and (
+        actor.role == "admin"
+        or actor.role == "teacher"
+        and any(c.teacher_user_id == actor.id for c in courses)
+    ):
+        rows.insert(1, [button("Добавить материал", f"c:materials:{subject_id}:0")])
     rows.extend(
         [
             [
@@ -800,6 +856,21 @@ async def upcoming_lesson_buttons(
     )
 
 
+def subject_homework_button(subject_id: int) -> InlineKeyboardButton:
+    return button("Все задания по предмету", HomeworkContext("subject", scope_id=subject_id).back)
+
+
+def lesson_action_buttons(lesson: Lesson) -> list[list[InlineKeyboardButton]]:
+    if lesson.status in {"completed", "missed"}:
+        return [[button("Изменить статус", f"c:lessonresult:{lesson.id}")]]
+    return [
+        [
+            button("Перенести", f"c:move:{lesson.id}"),
+            button("Не состоялся", f"c:lessonmiss:{lesson.id}"),
+        ]
+    ]
+
+
 async def lesson_page(
     message: Message,
     session: AsyncSession,
@@ -812,6 +883,12 @@ async def lesson_page(
 ) -> None:
     v = await crm.lesson_view(session, actor, lesson_id)
     lesson = v.lesson
+    staff = actor.role in {"admin", "teacher"}
+    own_or_admin = staff and (actor.role == "admin" or v.course.teacher_user_id == actor.id)
+    can_view_history = own_or_admin or (
+        actor.role == "teacher"
+        and await crm.can_read_family_homework(session, actor, v.student.student_id)
+    )
     history = crm.lesson_is_history(lesson)
     upcoming_rows = await upcoming_lesson_buttons(session, actor, v) if history else []
     text = f"<b>{escape(v.subject.name)} · {escape(v.student.name)}</b>\n"
@@ -835,13 +912,26 @@ async def lesson_page(
             keyboard(
                 [
                     *upcoming_rows,
+                    *([[subject_homework_button(v.course.subject_id)]] if can_view_history else []),
                     [button("Открыть актуальное расписание", f"c:lessonweek:{lesson.id}")],
                     [button("Постоянное расписание", f"c:course:{v.course.id}")],
                 ]
             ),
         )
         return
-    text += "\nСтатус: " + LESSON_STATUSES[lesson.status]
+    text += "\nСтатус: " + lesson_status_label(lesson)
+    if lesson.replaces_lesson_id:
+        original = await session.get(Lesson, lesson.replaces_lesson_id)
+        if original:
+            text += f"\nВзамен урока от {original.scheduled_date:%d.%m.%Y}."
+    makeup = await session.scalar(select(Lesson).where(Lesson.replaces_lesson_id == lesson.id))
+    linked_rows = []
+    if lesson.replaces_lesson_id:
+        linked_rows.append([button("Исходный урок", f"c:lesson:{lesson.replaces_lesson_id}")])
+    if makeup:
+        text += f"\nЗамена: {makeup.scheduled_date:%d.%m.%Y} · {lesson_time_label(makeup)}"
+        text += f" · {lesson_status_label(makeup).lower()}."
+        linked_rows.append([button("Открыть замену", f"c:lesson:{makeup.id}")])
     if history:
         text += "\n\nЭтот урок уже прошёл. Для подготовки откройте ближайший урок и его домашку."
     if lesson.certainty == "tentative":
@@ -865,29 +955,16 @@ async def lesson_page(
         [button("Курс и расписание", f"c:course:{v.course.id}")],
     ]
     if actor.role == "teacher" and v.course.teacher_user_id != actor.id:
-        schedule_rows = [*upcoming_rows, *schedule_rows]
-        if await crm.can_read_family_homework(session, actor, v.student.student_id):
-            schedule_rows.insert(
-                0, [button("Материалы предмета", f"c:materials:{v.course.subject_id}:0")]
-            )
-            schedule_rows.insert(
-                0,
-                [
-                    button(
-                        "История домашки" if history else "Домашка к этому уроку",
-                        f"c:lessonhwlist:{lesson.id}:0",
-                    )
-                ],
-            )
-            schedule_rows.insert(
-                1,
-                [
-                    button(
-                        "Домашние задания по предмету",
-                        f"c:hwlist:{v.student.student_id}:{v.course.subject_id}:0",
-                    )
-                ],
-            )
+        schedule_rows = [*linked_rows, *upcoming_rows, *schedule_rows]
+        if can_view_history:
+            subject_id = v.course.subject_id
+            schedule_rows = [
+                [button("Домашка к этому уроку", f"c:lessonhwlist:{lesson.id}:0")],
+                [subject_homework_button(subject_id)],
+                *await lesson_material_rows(session, actor, subject_id, lesson.id),
+                *await subject_material_rows(session, actor, subject_id),
+                *schedule_rows,
+            ]
         await send_page(message, text, keyboard(schedule_rows, back), replace=replace)
         return
     reports = (
@@ -909,7 +986,6 @@ async def lesson_page(
     has_homework = bool(
         (await crm.homework_for_lessons(session, actor, [v], include_issued=False))[lesson.id]
     )
-    staff = actor.role in {"admin", "teacher"}
     homework_action = (
         f"c:lessonhwlist:{lesson.id}:0"
         if has_homework or not staff
@@ -924,10 +1000,8 @@ async def lesson_page(
         ],
         [
             button(
-                "История домашки"
-                if history
-                else "Домашка к этому уроку"
-                if has_homework or not staff
+                "Домашка к этому уроку"
+                if history or has_homework or not staff
                 else "Добавить домашку",
                 f"c:lessonhwlist:{lesson.id}:0" if history else homework_action,
             )
@@ -936,14 +1010,16 @@ async def lesson_page(
     if history:
         rows = [*upcoming_rows, *rows]
     if staff:
-        rows.append([button("Перенести", f"c:move:{lesson.id}")])
+        rows.extend(lesson_action_buttons(lesson))
+        if lesson.status == "missed" and not makeup:
+            rows.append([button("Назначить замену", f"c:makeup:{lesson.id}")])
+        rows.append([subject_homework_button(v.course.subject_id)])
         rows.append([button("Записать итоги урока", f"j:editoutcome:{lesson.id}")])
         rows.append([button("Добавить материал урока", f"j:lessonmaterial:{lesson.id}")])
-    rows.append(
-        [button("Материалы этого урока", f"c:materials:{v.course.subject_id}:0:all:{lesson.id}")]
-    )
+    rows.extend(linked_rows)
+    rows.extend(await lesson_material_rows(session, actor, v.course.subject_id, lesson.id))
     rows.append([button("Итоги и пройденные темы", f"j:outcome:{lesson.id}")])
-    rows.append([button("Материалы предмета", f"c:materials:{v.course.subject_id}:0")])
+    rows.extend(await subject_material_rows(session, actor, v.course.subject_id))
     if actor.role in {"admin", "teacher"}:
         if lesson.status == "cancelled":
             rows.insert(0, [button("Вернуть в расписание", f"c:restorelesson:{lesson.id}")])
@@ -954,7 +1030,7 @@ async def lesson_page(
                 [
                     [button("Записать тему", f"c:topic:{lesson.id}")],
                     [button("Добавить домашку", f"c:newlessonhw:{lesson.id}")],
-                    [button("Выданные задания · история", f"c:issuedhwlist:{lesson.id}:0")],
+                    [button("Выдано на этом уроке", f"c:issuedhwlist:{lesson.id}:0")],
                     [button("Факт не подтверждён", f"c:report:{lesson.id}:unknown")],
                 ]
             )
@@ -963,14 +1039,13 @@ async def lesson_page(
             [
                 [
                     button(f"{label}: отменено", f"c:report:{lesson.id}:cancelled"),
-                    button(f"{label}: пропущено", f"c:report:{lesson.id}:missed"),
+                    *(
+                        [button(f"{label}: не состоялся", f"c:report:{lesson.id}:missed")]
+                        if not staff
+                        else []
+                    ),
                 ],
-                [
-                    button(
-                        "Домашние задания по предмету",
-                        f"c:hwlist:{v.student.student_id}:{v.course.subject_id}:0",
-                    )
-                ],
+                *([[subject_homework_button(v.course.subject_id)]] if not staff else []),
                 *schedule_rows,
             ]
         )
@@ -1062,7 +1137,7 @@ async def course_page(message: Message, session: AsyncSession, actor: User, cour
             )
     if not read_only or await crm.can_read_family_homework(session, actor, ss.student_id):
         rows.append([button("Домашние задания курса", f"c:coursehwlist:{c.id}:0")])
-        rows.append([button("Материалы предмета", f"c:materials:{ss.id}:0")])
+        rows.extend(await subject_material_rows(session, actor, ss.id))
         rows += [
             [
                 button("Что прошли", f"j:history:{c.id}:0"),
@@ -1094,7 +1169,7 @@ async def course_page(message: Message, session: AsyncSession, actor: User, cour
                         lesson.local_start.strftime("%H:%M") if lesson.local_start else "—",
                         "Заменено расписанием"
                         if lesson.is_superseded
-                        else LESSON_STATUSES[lesson.status],
+                        else lesson_status_label(lesson),
                     )
                     for lesson in history
                 ],
@@ -1156,11 +1231,16 @@ async def homework_list(
         return
     if issued_only:
         crm.require_staff(actor)
-    ids = [s.student_id for s in await crm.visible_students(session, actor, schedule=True)]
+    profile = None
+    scoped_subject = None
     can_add = actor.role != "teacher"
     if student_id:
-        await crm.require_student(session, actor, student_id, schedule=True)
-        ids = [student_id]
+        profile = await crm.require_student(session, actor, student_id, schedule=True)
+    ids = (
+        [student_id]
+        if student_id
+        else [s.student_id for s in await crm.visible_students(session, actor, schedule=True)]
+    )
     query = (
         select(Homework, Subject, StudentProfile)
         .join(StudentSubject, StudentSubject.id == Homework.subject_id)
@@ -1169,7 +1249,7 @@ async def homework_list(
         .where(StudentSubject.student_id.in_(ids))
     )
     if subject_id:
-        await crm.require_subject(session, actor, subject_id, read_only=True)
+        scoped_subject = await crm.require_subject(session, actor, subject_id, read_only=True)
         query = query.where(Homework.subject_id == subject_id)
         if actor.role == "teacher":
             can_add = (
@@ -1184,68 +1264,108 @@ async def homework_list(
                 )
                 is not None
             )
+    title = "Домашние задания"
+    context = HomeworkContext("student", page, scope_id=student_id)
+    back = f"c:student:{student_id}" if student_id else "c:home"
+    if subject_id:
+        context = HomeworkContext("subject", page, scope_id=subject_id)
+        back = f"c:subject:{subject_id}"
     if course_id:
         course = await crm.require_course(session, actor, course_id, schedule=True)
-        await crm.require_subject(session, actor, course.subject_id, read_only=True)
-        can_add = actor.role != "teacher" or course.teacher_user_id == actor.id
+        scoped_subject = await crm.require_subject(
+            session, actor, course.subject_id, read_only=True
+        )
+        can_add = course.is_active and (
+            actor.role != "teacher" or course.teacher_user_id == actor.id
+        )
         query = query.where(Homework.course_id == course_id)
+        context = HomeworkContext("course", page, scope_id=course_id)
+        back = f"c:course:{course_id}"
+        title += f" · {course.teacher_name}"
     if lesson_id:
         view = await crm.lesson_view(session, actor, lesson_id)
-        await crm.require_subject(session, actor, view.course.subject_id, read_only=True)
+        scoped_subject = await crm.require_subject(
+            session, actor, view.course.subject_id, read_only=True
+        )
         can_add = actor.role != "teacher" or view.course.teacher_user_id == actor.id
         query = query.where(Homework.lesson_id == lesson_id)
+        context = HomeworkContext("issued", page, scope_id=lesson_id)
+        back = f"c:lesson:{lesson_id}"
+        title = f"Выдано на уроке · {view.lesson.scheduled_date:%d.%m.%Y}"
+    if scoped_subject:
+        subject = await session.get(Subject, scoped_subject.subject_code)
+        profile = await crm.require_student(
+            session, actor, scoped_subject.student_id, schedule=True
+        )
+        assert subject
+        title += f" · {subject.name}"
+    if profile:
+        title += f" · {profile.name}"
     if actor.role == "teacher":
         query = query.where(crm.teacher_homework_scope(actor.id))
-    records = (
-        await session.execute(
-            query.order_by(
-                Homework.status.in_(("checked", "cancelled")),
-                Homework.due_date.asc().nulls_last(),
-                Homework.id.desc(),
-            )
-            .offset(page_offset(page))
-            .limit(PAGE_SIZE + 1)
+    if actor.role in {"admin", "teacher"}:
+        query = query.order_by(Homework.assigned_on.desc(), Homework.id.desc())
+    else:
+        query = query.order_by(
+            Homework.status.in_(("checked", "cancelled")),
+            Homework.due_date.asc().nulls_last(),
+            Homework.id.desc(),
         )
-    ).all()
-    deadlines = {h.id: await homework_due_label(session, h) for h, _, _ in records[:PAGE_SIZE]}
+    records = (await session.execute(query.offset(page_offset(page)).limit(PAGE_SIZE + 1))).all()
+    selected = records[:PAGE_SIZE]
+    deadlines = {h.id: await homework_due_label(session, h) for h, _, _ in selected}
+    attachment_counts: dict[int, int] = {}
+    if selected:
+        attachment_counts = dict(
+            (
+                await session.execute(
+                    select(HomeworkAttachment.homework_id, func.count())
+                    .where(
+                        HomeworkAttachment.homework_id.in_([h.id for h, _, _ in selected]),
+                        HomeworkAttachment.submission_id.is_(None),
+                    )
+                    .group_by(HomeworkAttachment.homework_id)
+                )
+            )
+            .tuples()
+            .all()
+        )
     items = [
-        button(str(page_offset(page) + i), f"c:homework:{h.id}")
-        for i, (h, _, _) in enumerate(records, 1)
+        button(
+            short(journal.task_label(h), 59) + (" 📎" if h.id in attachment_counts else ""),
+            f"c:homework:{h.id}:{context.tail}",
+        )
+        for h, _, _ in records
     ]
-    prefix = f"c:hwlist:{student_id}:{subject_id}"
-    back = f"c:subject:{subject_id}" if subject_id else "c:home"
-    if lesson_id:
-        prefix, back = f"c:issuedhwlist:{lesson_id}", f"c:lesson:{lesson_id}"
-    elif course_id:
-        prefix, back = f"c:coursehwlist:{course_id}", f"c:course:{course_id}"
-    rows = numbered_page(items, page, prefix)
+    rows = database_page(items, page, context.back.rsplit(":", 1)[0])
     if lesson_id and actor.role in {"admin", "teacher"} and can_add:
         rows.append([button("Добавить домашку", f"c:newlessonhw:{lesson_id}")])
     elif course_id and can_add:
         rows.append([button("Записать задание", f"c:newcoursehw:{course_id}")])
     elif subject_id and can_add:
         rows.append([button("Записать задание", f"c:newhw:{subject_id}")])
-    tables = [
-        Table(
-            ("№", "Ученик · предмет", "Задание", "Срок", "Принятие"),
-            [
-                (
-                    str(page_offset(page) + i),
-                    f"{student.name} · {subject.name}",
-                    short(journal.task_label(h)),
-                    deadlines[h.id],
-                    journal.acceptance_label(h),
-                )
-                for i, (h, subject, student) in enumerate(records[:PAGE_SIZE], 1)
-            ],
+    cells = []
+    for h, subject, student in selected:
+        name = journal.task_label(h)
+        if not scoped_subject:
+            name = f"{subject.name} · {name}"
+        if not profile:
+            name = f"{student.name} · {name}"
+        files = attachment_counts.get(h.id, 0)
+        cells.append(
+            (
+                short(name, 64) + (f" 📎 {files}" if files else ""),
+                f"{h.assigned_on:%d.%m.%y}",
+                deadlines[h.id],
+                journal.acceptance_label(h),
+            )
         )
-    ]
     await send_tables(
         message,
-        "Выданные задания · история" if lesson_id else "Домашние задания",
-        tables,
+        title,
+        [Table(("Задание", "Задано", "Срок", "Статус"), cells)] if cells else [],
         keyboard(rows, back),
-        summary="Нажмите номер, чтобы открыть задание." if records else "Записанных заданий нет.",
+        summary="" if cells else "Записанных заданий нет.",
     )
 
 
@@ -1277,6 +1397,8 @@ async def lesson_homework_page(
         actor.role == "teacher" and view.course.teacher_user_id == actor.id
     ):
         rows.append([button("Добавить домашку", f"c:newlessonhw:{lesson_id}")])
+    if actor.role in {"admin", "teacher"}:
+        rows.append([subject_homework_button(view.course.subject_id)])
     tables = (
         [
             Table(
@@ -1417,8 +1539,8 @@ async def homework_page(
     text += f"\nЗадано: {h.assigned_on:%d.%m.%Y}"
     text += "\nСрок: " + due_label
     text += "\n\n" + escaped_text(h.description)
-    if actor.role == "student" and files:
-        if not h.description.strip():
+    if files:
+        if actor.role == "student" and not h.description.strip():
             text += (
                 "Условие на прикреплённой картинке."
                 if image_files and len(files) == 1
@@ -1432,7 +1554,7 @@ async def homework_page(
                 else "Условие находится в прикреплённых материалах."
             )
         text += "\n\nФайлы задания:\n" + "\n".join(
-            escape(f.filename or ("Фото" if f.kind == "photo" else "Документ")) for f in files
+            escape(f.filename or media.ATTACHMENT_LABELS[f.kind]) for f in files
         )
     if h.source:
         text += "\n\nИсточник: " + escaped_text(h.source)
@@ -1490,14 +1612,9 @@ async def homework_page(
                 )
             ]
         )
-    if actor.role != "student":
-        rows.append([button("Материалы задания", f"c:files:{h.id}:0")])
-    if actor.role != "student" or await session.scalar(
-        select(SubjectMaterial.id)
-        .where(SubjectMaterial.subject_id == ss.id, SubjectMaterial.is_active.is_(True))
-        .limit(1)
-    ):
-        rows.append([button("Материалы предмета", f"c:materials:{ss.id}:0")])
+    if actor.role != "student" and files:
+        rows.append([button("Материалы задания", f"c:files:{h.id}:0{tail}")])
+    rows.extend(await subject_material_rows(session, actor, ss.id))
     if actor.role == "student" and submissions and not show_history:
         if submissions[0].feedback:
             text += "\n\n<b>Комментарий учителя</b>\n" + escaped_text(submissions[0].feedback)
@@ -1547,15 +1664,9 @@ async def homework_page(
         rows.append([button("История проверок", f"c:hwhistory:{h.id}{tail}")])
     if h.topic_id:
         rows.append([button("Открыть учебные модули предмета", f"c:subject:{ss.id}")])
-    back = (
-        f"c:lessonhwlist:{h.lesson_id}:0"
-        if h.lesson_id
-        else f"c:hwlist:{student.student_id}:{ss.id}:0"
-    )
-    if context:
-        back = context.back
+    if context is None:
+        context = HomeworkContext("subject", scope_id=ss.id)
     if actor.role == "student":
-        assert context
         rows.append(
             [button("К заданию", f"c:homework:{h.id}{tail}")]
             if show_history
@@ -1563,7 +1674,8 @@ async def homework_page(
         )
         await send_page(message, text, keyboard(rows, None))
     else:
-        await send_page(message, text, keyboard(rows, back))
+        rows.append([button(context.back_label, context.back)])
+        await send_page(message, text, keyboard(rows, None))
 
 
 async def files_page(
@@ -1584,10 +1696,7 @@ async def files_page(
     )
     files = (await session.scalars(query.order_by(HomeworkAttachment.id).limit(20))).all()
     for file in files:
-        if file.kind == "photo":
-            await message.answer_photo(file.file_id)
-        else:
-            await message.answer_document(file.file_id)
+        await media.send(message, file.kind, file.file_id)
     await message.answer(
         "Материалы отправлены." if files else "Прикреплённых файлов нет.",
         reply_markup=keyboard(

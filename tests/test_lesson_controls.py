@@ -10,10 +10,10 @@ import pytest
 from aiogram import Bot
 from sqlalchemy import select
 
-from app.crm import ui
+from app.crm import dashboard, ui
 from app.database.crm_models import Course, Homework, HomeworkAttachment, Lesson, ScheduleRule
 from app.services import crm
-from app.workers.lesson_prompts import deliver_lesson_prompts
+from app.workers.lesson_prompts import deliver_lesson_prompts, due_prompt
 from tests.test_crm import modules as modules
 from tests.test_crm import seed_family
 from tests.test_crm_forms import Driver
@@ -37,6 +37,8 @@ async def test_replaced_schedule_records_do_not_look_like_cancellations(
             select(ScheduleRule).where(ScheduleRule.source_key == "test-family:mon")
         )
         assert rule
+        course = await session.get(Course, rule.course_id)
+        assert course
         old = await session.scalar(
             select(Lesson).where(
                 Lesson.rule_id == rule.id, Lesson.scheduled_date == date(2026, 11, 9)
@@ -68,6 +70,7 @@ async def test_replaced_schedule_records_do_not_look_like_cancellations(
     assert callbacks(reply.kwargs["reply_markup"]) == [
         f"c:upcominglesson:{old.id}",
         f"c:upcominghw:{old.id}",
+        f"c:hwlist:0:{course.subject_id}:0",
         f"c:lessonweek:{old.id}",
         f"c:course:{rule.course_id}",
         "c:home",
@@ -286,7 +289,91 @@ async def test_prompts_are_owner_only_at_start_and_45_minutes(
     assert opening.args[0] == closing.args[0] == admin.telegram_chat_id
     assert "Начало занятия" in opening.args[1] and "После занятия" in closing.args[1]
     assert f"c:report:{lesson.id}:completed" in callbacks(opening.kwargs["reply_markup"])
+    assert f"c:lessonmiss:{lesson.id}" in callbacks(opening.kwargs["reply_markup"])
+    assert f"c:move:{lesson.id}" in callbacks(opening.kwargs["reply_markup"])
     assert f"c:newlessonhw:{lesson.id}" in callbacks(closing.kwargs["reply_markup"])
     async with db_sessions() as session:
         stored = await session.get(Lesson, lesson.id)
         assert stored and stored.followup_prompt_at == followup and stored.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_missed_lesson_keeps_history_and_can_get_a_separate_makeup(
+    db_sessions: Any, modules: Any, monkeypatch: Any
+) -> None:
+    start = datetime(2026, 12, 11, 8, tzinfo=UTC)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Self:
+            return cls.fromtimestamp(start.timestamp(), tz)
+
+    monkeypatch.setattr(crm, "datetime", FrozenDateTime)
+    f = await seed_family(db_sessions, modules)
+    owner, parent = Driver(f), Driver(f, "500")
+    course = f["course"]
+    async with db_sessions() as session, session.begin():
+        original = await crm.create_lesson(
+            session, owner.user, course.id, start.date(), time(9), topic="Recorded topic"
+        )
+        original.duration_minutes = 45
+        homework = await crm.create_homework(
+            session,
+            owner.user,
+            course.subject_id,
+            "Keep original deadline",
+            "Work",
+            None,
+            course_id=course.id,
+            due_choice=f"lesson:{original.id}",
+        )
+    await owner.click(f"c:lessonmiss:{original.id}")
+    reason_menu = cast(AsyncMock, owner.message.answer).await_args
+    assert reason_menu and f"c:markmiss:{original.id}:student_ill" in callbacks(
+        reason_menu.kwargs["reply_markup"]
+    )
+    await parent.click(f"c:markmiss:{original.id}:student_ill")
+    async with db_sessions() as session:
+        lesson = await session.get(Lesson, original.id)
+        assert lesson and lesson.status == "planned"
+    await owner.click(f"c:markmiss:{original.id}:student_ill")
+    card = cast(AsyncMock, owner.message.answer).await_args
+    assert card and "Не состоялся · болезнь ученика" in card.args[0]
+    assert f"c:makeup:{original.id}" in callbacks(card.kwargs["reply_markup"])
+    assert f"c:move:{original.id}" not in callbacks(card.kwargs["reply_markup"])
+    async with db_sessions() as session, session.begin():
+        lesson = await session.get(Lesson, original.id)
+        assert lesson and due_prompt(lesson, start + timedelta(minutes=45)) is None
+        with pytest.raises(ValueError, match="назначьте замену"):
+            await crm.move_lesson(session, owner.user, lesson.id, date(2026, 12, 12), time(10))
+        await dashboard.week_page(
+            parent.message, f["app"], session, parent.user, f["users"]["100"].id, 0
+        )
+        week = cast(Any, parent.message.bot).send_rich_message.await_args
+        assert "не состоялся · болезнь ученика" in week.kwargs["rich_message"].html
+    await owner.click(f"c:makeup:{original.id}")
+    await owner.fill({"day": "12.12.2026", "clock": "10"})
+    await owner.save()
+    async with db_sessions() as session, session.begin():
+        kept = await session.get(Lesson, original.id)
+        makeup = await session.scalar(
+            select(Lesson).where(Lesson.replaces_lesson_id == original.id)
+        )
+        assert kept and kept.status == "missed" and kept.scheduled_date == start.date()
+        assert kept.missed_reason == "student_ill"
+        assert makeup and makeup.status == "planned" and makeup.rule_id is None
+        assert makeup.scheduled_date == date(2026, 12, 12) and makeup.local_start == time(10)
+        assert makeup.duration_minutes == 45 and makeup.topic == "Recorded topic"
+        stored = await session.get(Homework, homework.id)
+        assert stored and stored.due_date == start.date() and stored.due_lesson_id == kept.id
+        with pytest.raises(ValueError, match="Замена уже назначена"):
+            await crm.schedule_makeup(session, owner.user, kept.id, date(2026, 12, 13), time(10))
+    await owner.click(f"c:lesson:{original.id}")
+    original_card = cast(AsyncMock, owner.message.answer).await_args
+    assert original_card and f"c:lesson:{makeup.id}" in callbacks(
+        original_card.kwargs["reply_markup"]
+    )
+    await parent.click(f"c:lesson:{makeup.id}")
+    replacement_card = cast(AsyncMock, parent.message.answer).await_args
+    assert replacement_card and "Взамен урока от 11.12.2026" in replacement_card.args[0]
+    assert f"c:lesson:{original.id}" in callbacks(replacement_card.kwargs["reply_markup"])

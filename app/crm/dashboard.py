@@ -144,14 +144,11 @@ async def own_week_page(
     rows = []
     for v in selected:
         lesson = v.lesson
-        status = {"completed": "✓ ", "cancelled": "Отменено · ", "missed": "Пропущено · "}.get(
-            lesson.status, ""
-        )
         when = f"{ui.DAYS[lesson.scheduled_date.weekday()]} {lesson.scheduled_date:%d.%m} "
         when += ui.lesson_time_label(lesson)
         cell = (
             when,
-            short(status + v.student.name + " · " + v.subject.name, 70),
+            ui.lesson_calendar_label(lesson, short(v.student.name + " · " + v.subject.name, 64)),
             *homework[lesson.id],
         )
         cells.append(BoldRow(cell) if lesson.scheduled_date == today else cell)
@@ -313,8 +310,9 @@ async def day_page(
 
     schools = [v for v in views if school_lesson(v) and v.lesson.status != "cancelled"]
     ordinary = [v for v in views if not school_lesson(v)]
-    hidden = sum(past(v) for v in ordinary) if is_today and not history else 0
-    visible = [v for v in ordinary if (history or not is_today or not past(v))]
+    remaining = [v for v in ordinary if not past(v) or v.lesson.status == "missed"]
+    hidden = len(ordinary) - len(remaining) if is_today and not history else 0
+    visible = remaining if is_today and not history else ordinary
     visible += [v for v in schools if v.student.student_id == school]
     visible.sort(
         key=lambda v: (
@@ -334,10 +332,7 @@ async def day_page(
     cells_by_id: dict[int, tuple[str, ...] | BoldRow] = {}
     for view in visible:
         lesson = view.lesson
-        status = {"completed": "✓ ", "cancelled": "Отменено · ", "missed": "Пропущено · "}.get(
-            lesson.status, ""
-        )
-        label = status + view.subject.name
+        label = ui.lesson_calendar_label(lesson, view.subject.name)
         if not own and not school_lesson(view):
             label += " · " + view.course.teacher_name
         if lesson.certainty == "tentative":
@@ -591,7 +586,11 @@ async def week_page(
         school_count = sum(school_lesson(v) for v in items)
         extra = [v for v in items if not school_lesson(v)]
         parts = [f"Школа · {school_count}"] if school_count else []
-        parts += [f"{ui.lesson_time_label(v.lesson)} {v.subject.name}" for v in extra]
+        parts += [
+            f"{ui.lesson_time_label(v.lesson)} "
+            + ui.lesson_calendar_label(v.lesson, v.subject.name, mark_completed=False)
+            for v in extra
+        ]
         cell = (f"{ui.DAYS[n]} {day:%d.%m}", "; ".join(parts) or "Свободно")
         cells.append(BoldRow(cell) if day == today else cell)
         rows.append(

@@ -47,6 +47,11 @@ def fake_message(telegram_id: int, bot: AsyncMock | None = None) -> Message:
         answer=AsyncMock(),
         answer_photo=AsyncMock(),
         answer_document=AsyncMock(),
+        answer_audio=AsyncMock(),
+        answer_video=AsyncMock(),
+        answer_voice=AsyncMock(),
+        answer_video_note=AsyncMock(),
+        answer_animation=AsyncMock(),
         edit_reply_markup=AsyncMock(),
     )
     return cast(Message, value)

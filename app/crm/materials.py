@@ -5,7 +5,6 @@ from html import escape
 from aiogram.types import Message
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
 
 from app.crm import ui
 from app.crm.compact import short
@@ -18,6 +17,7 @@ from app.database.crm_models import (
     SubjectMaterial,
 )
 from app.database.models import User
+from app.services import attachments as media
 from app.services import crm, materials
 
 
@@ -32,7 +32,7 @@ async def list_page(
     lesson_id: int = 0,
     search: str = "",
 ) -> None:
-    query = await materials.visible_query(session, actor, subject_id)
+    query = await materials.current_query(session, actor, subject_id, lesson_id=lesson_id)
     kinds = {
         "all": "Все материалы",
         "presentation": "Презентации",
@@ -44,39 +44,20 @@ async def list_page(
     }
     if kind not in kinds:
         raise ValueError("Вид материала недоступен.")
-    if kind != "all":
-        query = query.where(SubjectMaterial.kind == kind)
+    course = None
     if lesson_id:
         lesson = await session.get(Lesson, lesson_id)
         course = await session.get(Course, lesson.course_id) if lesson else None
         if not course or course.subject_id != subject_id:
             raise crm.AccessDenied("Урок недоступен для этого предмета.")
-        query = query.where(SubjectMaterial.lesson_id == lesson_id)
+    counts = await materials.category_counts(session, query)
+    if kind != "all":
+        query = query.where(SubjectMaterial.kind == kind)
     if search:
         query = query.where(
             SubjectMaterial.title.icontains(search, autoescape=True)
             | SubjectMaterial.description.icontains(search, autoescape=True)
         )
-    newer = aliased(SubjectMaterial)
-    visible_newer = newer.visibility == "family"
-    if actor.role == "admin":
-        visible_newer = newer.is_active.is_(True)
-    elif actor.role == "teacher":
-        visible_newer = (
-            visible_newer
-            | (newer.author_id == actor.id)
-            | newer.course_id.in_(select(Course.id).where(Course.teacher_user_id == actor.id))
-        )
-    # Old versions remain accessible from their cards, but do not clutter the current list.
-    query = query.where(
-        ~select(newer.id)
-        .where(
-            newer.previous_material_id == SubjectMaterial.id,
-            newer.is_active.is_(True),
-            visible_newer,
-        )
-        .exists()
-    )
     records = (
         await session.scalars(
             query.order_by(
@@ -90,11 +71,21 @@ async def list_page(
     assert ss
     subject = await session.get(Subject, ss.subject_code)
     assert subject
+    attached = set()
+    if records:
+        attached = set(
+            await session.scalars(
+                select(MaterialAttachment.material_id)
+                .where(MaterialAttachment.material_id.in_([item.id for item in records]))
+                .distinct()
+            )
+        )
     rows = [
         [
             ui.button(
                 (f"{item.material_date:%d.%m.%Y} · " if item.material_date else "")
                 + short(item.title, 48)
+                + (" 📎" if item.id in attached else "")
                 + (" 🔒" if item.visibility == "teacher" else ""),
                 f"c:material:{item.id}",
             )
@@ -108,55 +99,51 @@ async def list_page(
         nav.append(ui.button("→", f"c:materials:{subject_id}:{page + 1}:{kind}:{lesson_id}"))
     if nav and not search:
         rows.append(nav)
-    rows += [
-        [
-            ui.button("Презентации", f"c:materials:{subject_id}:0:presentation:0"),
-            ui.button("Учебники", f"c:materials:{subject_id}:0:textbook:0"),
-        ],
-        [
-            ui.button("Памятки и теория", f"c:materials:{subject_id}:0:reference:0"),
-            ui.button("Аудио", f"c:materials:{subject_id}:0:audio:0"),
-        ],
-        [
-            ui.button("Все материалы", f"c:materials:{subject_id}:0:all:0"),
-            ui.button("Программа PDF", f"c:materials:{subject_id}:0:plan:0"),
-        ],
-        [ui.button("Найти материал", f"j:searchmaterial:{subject_id}")],
+    filters = [
+        ui.button(f"{title} · {counts[key]}", f"c:materials:{subject_id}:0:{key}:{lesson_id}")
+        for key, title in kinds.items()
+        if key != "all" and key != kind and key in counts
     ]
-    can_add = (
-        actor.role == "admin"
-        or actor.role == "teacher"
-        and await session.scalar(
-            select(Course.id)
-            .where(
-                Course.subject_id == subject_id,
-                Course.teacher_user_id == actor.id,
-                Course.is_active.is_(True),
-            )
-            .limit(1)
-        )
-        is not None
-    )
-    if can_add:
-        courses = await crm.homework_courses(session, actor, subject_id)
-        rows += [
-            [ui.button("Добавить материал · " + short(c.teacher_name, 30), f"j:newmaterial:{c.id}")]
-            for c in courses
-        ]
-        if actor.role == "admin":
-            rows.append([ui.button("Добавить общий материал", f"c:newmaterial:{subject_id}")])
+    if counts and (kind != "all" or search):
+        filters.append(ui.button("Все материалы", f"c:materials:{subject_id}:0:all:{lesson_id}"))
+    rows.extend([filters[i : i + 2] for i in range(0, len(filters), 2)])
+    if not lesson_id and sum(counts.values()) > ui.PAGE_SIZE:
+        rows.append([ui.button("Найти материал", f"j:searchmaterial:{subject_id}")])
+    if actor.role in {"admin", "teacher"}:
+        if (
+            lesson_id
+            and course
+            and course.is_active
+            and (actor.role == "admin" or course.teacher_user_id == actor.id)
+        ):
+            rows.append([ui.button("Добавить материал урока", f"j:lessonmaterial:{lesson_id}")])
+        elif not lesson_id:
+            courses = await crm.homework_courses(session, actor, subject_id)
+            rows += [
+                [
+                    ui.button(
+                        "Добавить материал"
+                        if len(courses) == 1
+                        else "Добавить · " + c.teacher_name,
+                        f"j:newmaterial:{c.id}",
+                    )
+                ]
+                for c in courses
+            ]
+            if actor.role == "admin" and not courses:
+                rows.append([ui.button("Добавить материал", f"c:newmaterial:{subject_id}")])
     text = f"<b>Материалы · {escape(subject.name)}</b>\n"
     text += kinds[kind] + (" · материалы выбранного урока" if lesson_id else "")
-    text += "\n" + (
-        "Файлы хранятся в Telegram. Нажмите материал, чтобы получить файл."
-        if records
-        else "В этом разделе материалов пока нет."
-    )
+    if attached:
+        text += "\n📎 К материалу прикреплён файл."
+    if not records:
+        text += "\nВ этом разделе материалов пока нет."
     if search:
         text += "\nПоиск: " + escape(search)
         if len(records) > ui.PAGE_SIZE:
             text += "\nПоказаны первые 8 результатов. Уточните запрос, чтобы найти остальные."
-    await ui.send_page(message, text, ui.keyboard(rows, f"c:subject:{subject_id}"))
+    back = f"c:lesson:{lesson_id}" if lesson_id else f"c:subject:{subject_id}"
+    await ui.send_page(message, text, ui.keyboard(rows, back))
 
 
 async def material_page(message: Message, session: AsyncSession, actor: User, ident: int) -> None:
@@ -229,10 +216,7 @@ async def files_page(message: Message, session: AsyncSession, actor: User, ident
         )
     ).all()
     for file in files:
-        if file.kind == "photo":
-            await message.answer_photo(file.file_id)
-        else:
-            await message.answer_document(file.file_id)
+        await media.send(message, file.kind, file.file_id)
     await message.answer(
         "Материалы отправлены." if files else "Прикреплённых файлов нет.",
         reply_markup=ui.keyboard([], f"c:material:{ident}"),

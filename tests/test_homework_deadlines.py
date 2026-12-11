@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, time
-from typing import Any
+from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
 
-from app.crm import ui
+from app.crm import dashboard, ui
 from app.database.crm_models import Homework
+from app.handlers import crm as handlers
 from app.services import crm
 from tests.test_crm import modules as modules
 from tests.test_crm_forms import Driver
@@ -22,6 +24,7 @@ class FrozenDateTime(datetime):
 
 async def deadline_family(db_sessions: Any, modules: Any, monkeypatch: Any) -> dict[str, Any]:
     monkeypatch.setattr(crm, "datetime", FrozenDateTime)
+    monkeypatch.setattr(handlers, "datetime", FrozenDateTime)
     f = await teacher_family(db_sessions, modules)
     async with db_sessions() as session, session.begin():
         for label, day, status, course in [
@@ -130,11 +133,12 @@ async def test_deadline_form_has_nearest_lessons_manual_date_and_no_deadline(
     await teacher.click(f"c:newcoursehw:{f['primary'].id}")
     await teacher.fill({"title": "Form auto", "work": "Read", "topic_id": "none"})
     data = await teacher.state.get_data()
-    assert data["values"]["due_date"] == "next"
+    assert data["values"]["due_date"] == f"lesson:{f['next'].id}"
     await teacher.click("c:formdeadline")
     data = await teacher.state.get_data()
     spec = data["fields"][data["index"]]
-    assert spec["kind"] == "deadline" and spec["options"][0][0] == "next"
+    assert spec["kind"] == "deadline"
+    assert spec["options"][0][0] == f"lesson:{f['next'].id}"
     later_index = next(
         i for i, (code, _) in enumerate(spec["options"]) if code == f"lesson:{f['later'].id}"
     )
@@ -158,6 +162,102 @@ async def test_deadline_form_has_nearest_lessons_manual_date_and_no_deadline(
     async with db_sessions() as session:
         h = await crm.require_homework(session, f["teacher"], h.id)
         assert h.due_kind == "none" and h.due_date is None and h.due_lesson_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["999", "771"])
+async def test_edit_nearest_button_saves_shown_lesson_even_if_it_is_the_source(
+    db_sessions: Any, modules: Any, monkeypatch: Any, role: str
+) -> None:
+    f = await deadline_family(db_sessions, modules, monkeypatch)
+    teacher = Driver(f, role)
+    async with db_sessions() as session, session.begin():
+        h = await crm.create_homework(
+            session,
+            teacher.user,
+            f["primary"].subject_id,
+            "Wrong future deadline",
+            "Read",
+            None,
+            course_id=f["primary"].id,
+            lesson_id=f["next"].id,
+            due_choice=f"lesson:{f['later'].id}",
+        )
+    await teacher.click(f"c:hwdate:{h.id}")
+    data = await teacher.state.get_data()
+    options = data["fields"][data["index"]]["options"]
+    assert options[0][0] == f"lesson:{f['next'].id}"
+    assert "06.11" in options[0][1]
+    await teacher.click("c:pick:0")
+    preview_call = cast(AsyncMock, teacher.message.answer).await_args
+    assert preview_call is not None
+    preview = preview_call.args[0]
+    assert "06.11" in preview
+    await teacher.save()
+    async with db_sessions() as session:
+        stored = await session.get(Homework, h.id)
+        assert stored and stored.due_lesson_id == f["next"].id
+        assert stored.due_date == date(2026, 11, 6)
+        view = await crm.lesson_view(session, teacher.user, f["next"].id)
+        assert (await dashboard.homework_labels(session, teacher.user, [view]))[view.lesson.id] == (
+            "Есть",
+            "Нет",
+        )
+
+
+@pytest.mark.asyncio
+async def test_legacy_open_deadline_edit_resolves_next_without_issuing_lesson(
+    db_sessions: Any, modules: Any, monkeypatch: Any
+) -> None:
+    f = await deadline_family(db_sessions, modules, monkeypatch)
+    async with db_sessions() as session, session.begin():
+        h = await crm.create_homework(
+            session,
+            f["teacher"],
+            f["primary"].subject_id,
+            "Legacy open form",
+            "Read",
+            None,
+            course_id=f["primary"].id,
+            lesson_id=f["next"].id,
+            due_choice="next",
+        )
+        assert h.due_lesson_id == f["later"].id
+        await crm.set_homework_deadline(session, f["teacher"], h.id, "next")
+        assert h.due_lesson_id == f["next"].id and h.due_date == date(2026, 11, 6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_kind", ["future", "started", "completed"])
+async def test_new_homework_default_depends_on_whether_source_has_started(
+    db_sessions: Any, modules: Any, monkeypatch: Any, source_kind: str
+) -> None:
+    f = await deadline_family(db_sessions, modules, monkeypatch)
+    teacher = Driver(f, "771")
+    source = f["later"]
+    if source_kind != "future":
+        async with db_sessions() as session, session.begin():
+            source = await crm.create_lesson(
+                session,
+                teacher.user,
+                f["primary"].id,
+                date(2026, 11, 4),
+                time(12, 45),
+                status="completed" if source_kind == "completed" else "planned",
+            )
+    target = source if source_kind == "future" else f["next"]
+    await teacher.click(f"c:newlessonhw:{source.id}")
+    await teacher.fill({"title": "Source default", "work": "Read", "topic_id": "none"})
+    data = await teacher.state.get_data()
+    assert data["values"]["due_date"] == f"lesson:{target.id}"
+    preview_call = cast(AsyncMock, teacher.message.answer).await_args
+    assert preview_call is not None
+    preview = preview_call.args[0]
+    assert target.scheduled_date.strftime("%d.%m") in preview
+    await teacher.save()
+    async with db_sessions() as session:
+        h = await session.scalar(select(Homework).where(Homework.title == "Source default"))
+        assert h and h.due_lesson_id == target.id and h.lesson_id == source.id
 
 
 @pytest.mark.asyncio

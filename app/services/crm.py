@@ -51,6 +51,15 @@ SUBJECTS = {
 }
 
 
+MISSED_REASONS = {
+    "student_ill": "Болезнь ученика",
+    "student_absent": "Ученик не пришёл",
+    "teacher_unavailable": "По инициативе преподавателя",
+    "other": "Другая причина",
+    "unspecified": "",
+}
+
+
 class AccessDenied(ValueError):
     pass
 
@@ -698,13 +707,24 @@ async def report_lesson(
     lesson_id: int,
     status: str,
     note: str = "",
+    *,
+    missed_reason: str | None = None,
 ) -> None:
     lesson = await require_lesson(session, actor, lesson_id, lock=True)
     ensure_current_lesson(lesson)
     if status not in {"completed", "cancelled", "missed", "unknown"}:
         raise ValueError("Неизвестный статус занятия.")
+    if missed_reason is not None:
+        require_staff(actor)
+        if status != "missed" or missed_reason not in MISSED_REASONS:
+            raise ValueError("Выберите причину из списка.")
+        note = MISSED_REASONS[missed_reason]
+        if lesson.status == status and lesson.missed_reason == missed_reason:
+            return
     session.add(LessonReport(lesson_id=lesson_id, actor_id=actor.id, status=status, note=note))
     if actor.role in {"admin", "teacher"}:
+        if status != "missed" or lesson.status != "missed" or missed_reason is not None:
+            lesson.missed_reason = missed_reason
         lesson.status = status
     view = await lesson_view(session, actor, lesson_id)
     await event(
@@ -787,6 +807,8 @@ async def move_lesson(
     validate_local_time(day, clock, lesson.timezone)
     if lesson.status == "completed":
         raise ValueError("Проведённый урок нельзя переносить. Сначала исправьте его статус.")
+    if lesson.status == "missed":
+        raise ValueError("Урок не состоялся. Чтобы провести его в другой день, назначьте замену.")
     before = f"{lesson.scheduled_date} {lesson.local_start or 'время не назначено'}"
     if (lesson.scheduled_date, lesson.local_start) != (day, clock):
         lesson.start_prompt_at = lesson.followup_prompt_at = None
@@ -845,6 +867,32 @@ async def create_lesson(
     await session.flush()
     await event(session, actor, "lesson", lesson.id, "Добавлено разовое занятие.")
     return lesson
+
+
+async def schedule_makeup(
+    session: AsyncSession, actor: User, lesson_id: int, day: date, clock: time
+) -> Lesson:
+    require_staff(actor)
+    source = await require_lesson(session, actor, lesson_id, lock=True)
+    ensure_current_lesson(source)
+    if source.status != "missed":
+        raise ValueError("Сначала отметьте, что исходный урок не состоялся.")
+    if await session.scalar(select(Lesson.id).where(Lesson.replaces_lesson_id == source.id)):
+        raise ValueError("Замена уже назначена. Откройте её из карточки исходного урока.")
+    target = datetime.combine(day, clock, ZoneInfo(source.timezone)).astimezone(UTC)
+    if target <= datetime.now(UTC):
+        raise ValueError("Выберите будущую дату и время для замены.")
+    makeup = await create_lesson(session, actor, source.course_id, day, clock, topic=source.topic)
+    makeup.replaces_lesson_id = source.id
+    makeup.duration_minutes = source.duration_minutes
+    await event(
+        session,
+        actor,
+        "lesson",
+        source.id,
+        f"Назначена замена на {day:%d.%m.%Y} в {clock:%H:%M}.",
+    )
+    return makeup
 
 
 async def replace_rule(
@@ -1065,6 +1113,14 @@ async def set_homework_deadline(
 ) -> None:
     require_staff(actor)
     homework = await require_homework(session, actor, homework_id, lock=True)
+    # Older open edit forms send "next" for the nearest displayed lesson.
+    # Their list was computed from now, without the original issuing lesson.
+    if choice == "next":
+        lessons = await upcoming_homework_lessons(
+            session, actor, homework.subject_id, course_id=homework.course_id, limit=1
+        )
+        if lessons:
+            choice = f"lesson:{lessons[0].id}"
     await _apply_homework_deadline(session, actor, homework, choice)
 
 

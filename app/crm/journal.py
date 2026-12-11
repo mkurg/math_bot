@@ -185,7 +185,7 @@ async def outcome_page(
     else:
         text += "\n\nИтоги ещё не записаны. Плановая тема не означает, что её успели пройти."
     rows = [
-        [ui.button("Материалы урока", f"c:materials:{course.subject_id}:0:all:{lesson_id}")],
+        *await ui.lesson_material_rows(session, actor, course.subject_id, lesson_id),
         [ui.button("Задания к уроку", f"c:lessonhwlist:{lesson_id}:0")],
     ]
     if manages(actor, course):

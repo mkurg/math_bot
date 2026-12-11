@@ -75,12 +75,15 @@ each slot can be weekly or fortnightly. A single moved lesson keeps its original
 identity. Unknown times and tentative schedules are displayed explicitly. Participant
 attendance reports remain separate from the teacher's confirmed lesson status.
 
-Homework accepts text, photos and documents using Telegram file IDs, without storing media
+Homework accepts text, photos, documents, audio, video, voice/video messages and animations
+using Telegram file IDs, without storing media
 copies on the application server. Submissions and teacher reviews are versioned. Teacher
 answer keys stay private. Ordinary homework is checked by the teacher; the existing
 learning modules keep their deterministic automatic answer checks.
 
-New homework defaults to the next lesson in its course. The confirmation screen has
+New homework added from a future lesson defaults to that lesson; during or after a
+lesson it defaults to the next lesson in its course. Dated buttons save the displayed
+lesson directly, including when changing a deadline. The confirmation screen has
 **Изменить срок**; both creation and later edits offer upcoming lessons, a manual date
 and **Без срока**. A lesson-linked deadline follows that lesson when it moves. For
 ad-hoc courses without a next lesson, homework stays marked **К следующему уроку**

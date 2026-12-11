@@ -28,6 +28,7 @@ from app.database.crm_models import (
     SupervisionNote,
 )
 from app.handlers import crm as handlers
+from app.services.attachments import ATTACHMENT_KINDS
 from tests.test_crm import modules as modules
 from tests.test_crm import seed_family
 from tests.test_handlers import fake_callback, fake_message
@@ -54,7 +55,9 @@ class Driver:
 
     async def text(self, text: str) -> None:
         message = cast(Any, self.message)
-        message.text, message.caption, message.photo, message.document = text, None, None, None
+        message.text, message.caption = text, None
+        for kind in ATTACHMENT_KINDS:
+            setattr(message, kind, None)
         await handlers.form_message(self.message, self.family["app"], self.state)
 
     async def fill(
@@ -118,7 +121,8 @@ async def test_teacher_child_parent_homework_flow_uses_real_forms(
     await teacher.save()
     async with db_sessions() as session:
         h = await session.scalar(select(Homework).where(Homework.title == "Brackets homework"))
-        assert h and h.due_kind == "next_lesson" and h.topic_id == "algebraic_expressions"
+        assert h and h.due_kind == "lesson" and h.due_lesson_id is not None
+        assert h.topic_id == "algebraic_expressions"
     await child.click(f"c:submit:{h.id}")
     await child.fill({"work": "ab+c"}, document=True)
     await child.save()

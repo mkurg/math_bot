@@ -336,7 +336,8 @@ async def test_private_replacement_keeps_public_material_available_and_versions_
         call = cast(AsyncMock, parent.message.answer).await_args
         assert call
         labels = [b.text for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
-        assert "PUBLIC_VERSION" in labels and "PRIVATE_VERSION" not in labels
+        assert "PUBLIC_VERSION 📎" in labels
+        assert not any("PRIVATE_VERSION" in label for label in labels)
     teacher = Driver(f, "771")
     await teacher.click(f"j:publish:{new.id}")
     async with db_sessions() as session:

@@ -9,7 +9,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, Telegra
 from sqlalchemy import select
 
 from app.bot import Application
-from app.crm.ui import button, keyboard
+from app.crm.ui import button, keyboard, lesson_action_buttons
 from app.database.crm_models import Course, Homework, Lesson
 from app.database.models import User
 from app.services import crm
@@ -94,9 +94,8 @@ async def _send_prompt(
         )
         rows = []
         if lesson.status != "completed":
-            rows.append(
-                [button("Подтвердить, что урок состоялся", f"c:report:{lesson.id}:completed")]
-            )
+            rows.append([button("Состоялся", f"c:report:{lesson.id}:completed")])
+        rows.extend(lesson_action_buttons(lesson))
         if homework:
             rows.append([button("Выданные задания", f"c:issuedhwlist:{lesson.id}:0")])
         else:

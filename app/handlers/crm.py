@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import secrets
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, time
+from datetime import UTC, date, datetime, time
 from html import escape
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -41,6 +41,7 @@ from app.database.crm_models import (
 from app.database.models import User
 from app.handlers.common import actor, callback_actor, show_main_menu
 from app.handlers.progress import render_progress
+from app.services import attachments as media
 from app.services import crm, materials
 from app.services.statistics import progress_for_topic
 from app.services.telegram_html import html_chunks
@@ -185,8 +186,7 @@ async def submission_preview(message: Message, state: FSMContext) -> None:
     if attachments:
         text += f"\n\nПрикреплено файлов: {len(attachments)}"
         text += "\n" + "\n".join(
-            escape(a.get("filename") or ("Фото" if a["kind"] == "photo" else "Документ"))
-            for a in attachments
+            escape(a.get("filename") or media.ATTACHMENT_LABELS[a["kind"]]) for a in attachments
         )
     if not work and not attachments:
         text += "\n\nСначала пришли текст, фото или файл с выполненной работой."
@@ -202,11 +202,18 @@ async def submission_preview(message: Message, state: FSMContext) -> None:
         [ui.button("Отмена", "c:cancel")],
     ]
     markup = ui.keyboard(rows, None)
-    if len(attachments) == 1 and len(text.encode("utf-16-le")) // 2 <= 900:
+    if (
+        len(attachments) == 1
+        and attachments[0]["kind"] != "video_note"
+        and len(text.encode("utf-16-le")) // 2 <= 900
+    ):
         attachment = attachments[0]
-        method = message.answer_photo if attachment["kind"] == "photo" else message.answer_document
-        await method(attachment["file_id"], caption=text, reply_markup=markup)
+        await media.send(
+            message, attachment["kind"], attachment["file_id"], caption=text, reply_markup=markup
+        )
     else:
+        if len(attachments) == 1 and attachments[0]["kind"] == "video_note":
+            await media.send(message, "video_note", attachments[0]["file_id"])
         chunks = html_chunks(text)
         for index, chunk in enumerate(chunks):
             await message.answer(
@@ -265,13 +272,14 @@ async def prompt(message: Message, state: FSMContext) -> None:
         if data["kind"] == "submission":
             await ui.send_page(
                 message,
-                text + "\nПришли готовое решение текстом, фото или файлом. "
+                text + "\nПришли готовое решение текстом, фото, документом, аудио или видео. "
                 "Можно несколько сообщений. После загрузки нажми «Отправить учителю».",
                 ui.keyboard([[ui.button("Отмена", "c:cancel")]], None),
             )
             return
         text += (
-            "\nПришлите текст, фото или файл. Можно несколько сообщений, до 20 файлов. "
+            "\nПришлите текст, фото, документ, аудио или видео. "
+            "Можно несколько сообщений, до 20 файлов. "
             "Затем нажмите «Готово»."
         )
         rows.append([ui.button("Готово", "c:workdone")])
@@ -402,6 +410,13 @@ async def save_form(app: Application, user: User, data: dict[str, Any]) -> tuple
             assert move_day is not None
             await crm.move_lesson(session, user, p["lesson_id"], move_day, clock("clock"))
             return "lesson", p["lesson_id"]
+        if kind == "makeup":
+            makeup_day, makeup_time = day("day"), clock("clock")
+            assert makeup_day is not None and makeup_time is not None
+            lesson = await crm.schedule_makeup(
+                session, user, p["lesson_id"], makeup_day, makeup_time
+            )
+            return "lesson", lesson.id
         if kind == "topic":
             crm.require_staff(user)
             lesson = await crm.require_lesson(session, user, p["lesson_id"], lock=True)
@@ -675,6 +690,13 @@ async def deadline_options(
         course_id=course_id,
         after_lesson_id=after_lesson_id,
     )
+    source = await crm.require_lesson(session, user, after_lesson_id) if after_lesson_id else None
+    if source and source.status == "planned" and not source.is_superseded:
+        start = crm.lesson_start_at(source)
+        if (start is not None and start > datetime.now(UTC)) or (
+            start is None and source.scheduled_date >= crm.local_today(source.timezone)
+        ):
+            lessons = [source, *lessons][:5]
 
     def label(lesson: Lesson) -> str:
         clock = lesson.local_start.strftime("%H:%M") if lesson.local_start else "время?"
@@ -685,11 +707,16 @@ async def deadline_options(
 
     options = [
         (
-            "next",
-            "К следующему уроку" + (": " + label(lessons[0]) if lessons else " (ещё не назначен)"),
+            f"lesson:{lesson.id}",
+            ("К этому уроку: " if source and lesson.id == source.id else "К ближайшему уроку: ")
+            + label(lesson)
+            if index == 0
+            else label(lesson),
         )
+        for index, lesson in enumerate(lessons)
     ]
-    options.extend((f"lesson:{lesson.id}", label(lesson)) for lesson in lessons[1:])
+    if not lessons:
+        options.append(("next", "К следующему уроку (ещё не назначен)"))
     options.append(("none", "Без срока"))
     return options
 
@@ -791,7 +818,7 @@ async def navigation_form(
                     "deadline",
                     optional=True,
                     options=deadlines,
-                    default="next",
+                    default=deadlines[0][0],
                     auto_default=True,
                 ),
                 field(
@@ -835,6 +862,30 @@ async def navigation_form(
             [],
             f"Вернуть занятие в расписание? {lesson.scheduled_date:%d.%m.%Y} · {clock}",
         )
+        return
+    if action in {"lessonresult", "lessonmiss"}:
+        crm.require_staff(user)
+        lesson = await crm.require_lesson(session, user, ident)
+        crm.ensure_current_lesson(lesson)
+        if action == "lessonmiss":
+            rows = [
+                [ui.button(label or "Без причины", f"c:markmiss:{ident}:{reason}")]
+                for reason, label in crm.MISSED_REASONS.items()
+            ]
+            text = "Почему урок не состоялся?"
+        else:
+            rows = [
+                [ui.button("Состоялся", f"c:report:{ident}:completed")],
+                [
+                    ui.button(
+                        "Изменить причину" if lesson.status == "missed" else "Не состоялся",
+                        f"c:lessonmiss:{ident}",
+                    )
+                ],
+                [ui.button("Факт не подтверждён", f"c:report:{ident}:unknown")],
+            ]
+            text = "Текущий статус · " + ui.lesson_status_label(lesson)
+        await ui.send_page(message, escape(text), ui.keyboard(rows, f"c:lesson:{ident}"))
         return
     if action == "report":
         await crm.require_lesson(session, user, ident)
@@ -914,6 +965,7 @@ async def navigation_form(
         "coursenote",
         "topic",
         "move",
+        "makeup",
         "review",
         "hwdate",
         "cancelhw",
@@ -1181,14 +1233,19 @@ async def navigation_form(
             ],
             "Описание курса",
         )
-    elif action in {"topic", "move"}:
+    elif action in {"topic", "move", "makeup"}:
         lesson = await crm.require_lesson(session, user, ident)
+        crm.ensure_current_lesson(lesson)
+        if action == "move" and lesson.status == "missed":
+            raise ValueError("Урок не состоялся. Назначьте замену из карточки урока.")
+        if action == "makeup" and lesson.status != "missed":
+            raise ValueError("Сначала отметьте, что исходный урок не состоялся.")
         fields = (
             [field("topic", "Тема занятия", optional=True, default=lesson.topic or None)]
             if action == "topic"
             else [
-                field("day", "Новая дата занятия", "date"),
-                field("clock", "Новое время начала", "time", optional=True),
+                field("day", "Дата замены" if action == "makeup" else "Новая дата занятия", "date"),
+                field("clock", "Время начала", "time", optional=action == "move"),
             ]
         )
         await begin_form(
@@ -1197,7 +1254,11 @@ async def navigation_form(
             action,
             {"lesson_id": ident},
             fields,
-            "Тема занятия" if action == "topic" else "Перенос одного занятия",
+            {
+                "topic": "Тема занятия",
+                "move": "Перенос одного занятия",
+                "makeup": f"Назначить замену урока от {lesson.scheduled_date:%d.%m.%Y}",
+            }[action],
         )
     elif action == "review":
         h = await crm.require_homework(session, user, ident)
@@ -1489,21 +1550,14 @@ async def form_message(message: Message, app: Application, state: FSMContext) ->
     try:
         if spec["kind"] == "work":
             attachments = data["attachments"]
-            photo = getattr(message, "photo", None)
-            document = getattr(message, "document", None)
-            if photo or document:
+            attachment = media.from_message(message)
+            if attachment:
                 if len(attachments) >= 20:
                     raise ValueError("В одной работе можно прикрепить до 20 файлов.")
-                item = photo[-1] if photo else document
-                assert item is not None
-                attachments.append(
-                    dict(
-                        file_id=item.file_id,
-                        kind="photo" if photo else "document",
-                        filename=getattr(item, "file_name", "") or "",
-                    )
-                )
+                attachments.append(attachment)
             text = message.text or getattr(message, "caption", None) or ""
+            if not text and not attachment:
+                raise ValueError("Пришлите текст, фото, документ, аудио или видео.")
             values = data["values"]
             previous = values.get(spec["key"], "") or ""
             combined = "\n".join(t for t in (previous, text) if t)
@@ -1678,7 +1732,22 @@ async def navigate(callback: CallbackQuery, app: Application, state: FSMContext)
                 await accept_value(message, state, None)
             return
         await state.clear()
-        if action in {"report", "confirmtime", "move", "topic", "newlessonhw", "restorelesson"}:
+        if action == "markmiss":
+            crm.require_staff(user)
+            ident = int(args[0])
+            async with app.sessions() as session, session.begin():
+                await crm.report_lesson(session, user, ident, "missed", missed_reason=args[1])
+            await show_result(message, app, user, "lesson", ident)
+            return
+        if action in {
+            "report",
+            "confirmtime",
+            "move",
+            "topic",
+            "newlessonhw",
+            "restorelesson",
+            "makeup",
+        }:
             async with app.sessions() as session, session.begin():
                 lesson = await crm.require_lesson(session, user, int(args[0]))
                 if lesson.is_superseded:

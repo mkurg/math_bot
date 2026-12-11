@@ -179,6 +179,10 @@ class Lesson(TimestampMixin, Base):
     source_key: Mapped[str | None] = mapped_column(String(200), unique=True)
     start_prompt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     followup_prompt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    missed_reason: Mapped[str | None] = mapped_column(String(24))
+    replaces_lesson_id: Mapped[int | None] = mapped_column(
+        ForeignKey("lessons.id", ondelete="SET NULL"), unique=True
+    )
     is_superseded: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
     __table_args__ = (
@@ -310,7 +314,12 @@ class HomeworkAttachment(TimestampMixin, Base):
     kind: Mapped[str] = mapped_column(String(16))
     filename: Mapped[str] = mapped_column(String(256), default="")
 
-    __table_args__ = (CheckConstraint("kind IN ('photo', 'document')", name="attachment_kind"),)
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('photo','document','audio','video','voice','video_note','animation')",
+            name="attachment_kind",
+        ),
+    )
 
 
 class SubjectMaterial(TimestampMixin, Base):
@@ -354,7 +363,10 @@ class MaterialAttachment(TimestampMixin, Base):
     kind: Mapped[str] = mapped_column(String(16))
     filename: Mapped[str] = mapped_column(String(256), default="")
     __table_args__ = (
-        CheckConstraint("kind IN ('photo','document')", name="material_attachment_kind"),
+        CheckConstraint(
+            "kind IN ('photo','document','audio','video','voice','video_note','animation')",
+            name="material_attachment_kind",
+        ),
     )
 
 

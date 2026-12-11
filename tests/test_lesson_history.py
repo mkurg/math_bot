@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.crm import dashboard
-from app.database.crm_models import Homework, Lesson
+from app.database.crm_models import Homework, HomeworkAttachment, Lesson
 from app.handlers import crm as handlers
 from app.services import crm
 from tests.test_crm import modules as modules
@@ -102,6 +102,69 @@ async def test_old_lesson_has_history_and_dynamic_links_to_due_homework(
     async with db_sessions() as session:
         h = await session.get(Homework, f["license"].id)
         assert h and h.lesson_id == f["source"].id and h.due_lesson_id == f["upcoming"].id
+
+
+@pytest.mark.asyncio
+async def test_teacher_opens_full_subject_history_and_returns_from_old_task_files(
+    db_sessions: Any, modules: Any, monkeypatch: Any
+) -> None:
+    f = await history_family(db_sessions, modules, monkeypatch)
+    owner = Driver(f)
+    subject_id = f["primary"].subject_id
+    older = f["accepted"]
+    async with db_sessions() as session, session.begin():
+        stored = await session.get(Homework, older.id)
+        assert stored
+        stored.assigned_on = date(2026, 11, 4)
+        session.add(
+            HomeworkAttachment(
+                homework_id=older.id, kind="document", file_id="lesson-pdf", filename="task.pdf"
+            )
+        )
+        for index in range(8):
+            await crm.create_homework(
+                session,
+                owner.user,
+                subject_id,
+                f"NEWER_TASK_{index}",
+                "Condition",
+                date(2026, 11, 30),
+                course_id=f["primary"].id,
+            )
+    subject_link = f"c:hwlist:0:{subject_id}:0"
+    await owner.click(f"c:subject:{subject_id}")
+    assert subject_link in links(cast(AsyncMock, owner.message.answer).await_args)
+    await owner.click(f"c:lesson:{f['past'].id}")
+    lesson_card = cast(AsyncMock, owner.message.answer).await_args
+    assert subject_link in links(lesson_card)
+    await owner.click(f"c:lessonhwlist:{f['past'].id}:0")
+    lesson_tasks = cast(Any, owner.message.bot).send_rich_message.await_args
+    assert "PHONE_PASSPORT" in payload(lesson_tasks)
+    assert "NEWER_TASK_7" not in payload(lesson_tasks)
+    assert subject_link in links(lesson_tasks)
+    await owner.click(subject_link)
+    latest = cast(Any, owner.message.bot).send_rich_message.await_args
+    assert "NEWER_TASK_7" in payload(latest) and "PHONE_PASSPORT" not in payload(latest)
+    page_two = f"c:hwlist:0:{subject_id}:1"
+    assert page_two in links(latest)
+    await owner.click(page_two)
+    history = cast(Any, owner.message.bot).send_rich_message.await_args
+    assert "PHONE_PASSPORT" in payload(history) and "Принято" in payload(history)
+    task = next(
+        button
+        for row in history.kwargs["reply_markup"].inline_keyboard
+        for button in row
+        if button.text.startswith("PHONE_PASSPORT")
+    )
+    assert "📎" in task.text
+    await owner.click(task.callback_data)
+    homework = cast(AsyncMock, owner.message.answer).await_args
+    assert homework is not None and "task.pdf" in homework.args[0]
+    assert page_two in links(homework)
+    files_link = next(link for link in links(homework) if link.startswith(f"c:files:{older.id}:"))
+    await owner.click(files_link)
+    cast(AsyncMock, owner.message.answer_document).assert_awaited_once_with("lesson-pdf")
+    assert task.callback_data in links(cast(AsyncMock, owner.message.answer).await_args)
 
 
 @pytest.mark.asyncio

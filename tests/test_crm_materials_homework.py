@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
+from app.crm import materials as material_ui
 from app.crm import ui
 from app.database.crm_models import (
     Course,
@@ -189,6 +190,82 @@ async def test_subject_material_upload_download_permissions_and_archive(
     async with db_sessions() as session:
         assert not (await session.get(SubjectMaterial, item.id)).is_active
         assert await session.get(MaterialAttachment, file.id)
+
+
+@pytest.mark.asyncio
+async def test_material_links_count_only_visible_current_entries_and_hide_empty_sections(
+    db_sessions: Any, modules: Any, monkeypatch: Any
+) -> None:
+    f = await dashboard_family(db_sessions, modules, monkeypatch)
+    owner, child, parent = Driver(f), Driver(f, "100"), Driver(f, "500")
+    course, lesson = f["primary"], f["next"]
+    subject_id = course.subject_id
+    async with db_sessions() as session, session.begin():
+        book = await materials.create_material(
+            session,
+            owner.user,
+            subject_id,
+            "Учебник",
+            "",
+            [{"file_id": "book", "kind": "document"}],
+            kind="textbook",
+        )
+        slides = await materials.create_material(
+            session,
+            owner.user,
+            subject_id,
+            "Слайды",
+            "Описание",
+            [],
+            course.id,
+            kind="presentation",
+            lesson_id=lesson.id,
+        )
+        await materials.create_material(
+            session,
+            owner.user,
+            subject_id,
+            "Новые слайды",
+            "Описание",
+            [],
+            course.id,
+            kind="presentation",
+            lesson_id=lesson.id,
+            visibility="teacher",
+            previous_material_id=slides.id,
+        )
+        await materials.create_material(
+            session,
+            owner.user,
+            subject_id,
+            "Личная запись",
+            "Описание",
+            [],
+            course.id,
+            kind="audio",
+            visibility="teacher",
+        )
+    for reader in (owner, child, parent):
+        await reader.click(f"c:subject:{subject_id}")
+        call = cast(AsyncMock, reader.message.answer).await_args
+        assert f"c:materials:{subject_id}:0:textbook:0" in links(call)
+        async with db_sessions() as session:
+            await material_ui.list_page(reader.message, session, reader.user, subject_id)
+        call = cast(AsyncMock, reader.message.answer).await_args
+        buttons = {b.text for row in call.kwargs["reply_markup"].inline_keyboard for b in row}
+        assert "Презентации · 1" in buttons and "Учебники · 1" in buttons
+        assert "Аудио · 1" in buttons if reader is owner else "Аудио · 1" not in buttons
+        assert not any("Программа PDF" in b or "Памятки" in b for b in buttons)
+        assert f"c:material:{book.id}" in links(call)
+        assert (f"c:material:{slides.id}" in links(call)) == (reader is not owner)
+        await reader.click(f"c:lesson:{lesson.id}")
+        call = cast(AsyncMock, reader.message.answer).await_args
+        assert f"c:materials:{subject_id}:0:all:{lesson.id}" in links(call)
+        await reader.click(f"c:materials:{subject_id}:0:all:{lesson.id}")
+        call = cast(AsyncMock, reader.message.answer).await_args
+        assert f"c:materials:{subject_id}:0:presentation:{lesson.id}" in links(call)
+        assert f"c:material:{book.id}" not in links(call)
+        assert f"c:materials:{subject_id}:0:textbook:0" not in links(call)
 
 
 @pytest.mark.asyncio
