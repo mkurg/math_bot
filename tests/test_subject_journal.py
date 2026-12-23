@@ -238,7 +238,13 @@ async def test_private_materials_never_leak_to_family_or_other_family_reader(
     await teacher.click(f"j:publish:{private.id}")
     parent = Driver(f, "500")
     await parent.click(f"c:materialfiles:{private.id}")
-    cast(AsyncMock, parent.message.answer_document).assert_awaited_once_with("PRIVATE_FILE")
+    sent = cast(AsyncMock, parent.message.answer_document)
+    sent.assert_awaited_once()
+    assert sent.await_args.args == ("PRIVATE_FILE",)
+    assert (
+        sent.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        == f"c:material:{private.id}"
+    )
 
 
 @pytest.mark.asyncio
@@ -343,3 +349,52 @@ async def test_private_replacement_keeps_public_material_available_and_versions_
     async with db_sessions() as session:
         await materials.require_material(session, parent.user, old.id)
         await materials.require_material(session, parent.user, new.id)
+
+
+@pytest.mark.asyncio
+async def test_parent_progress_uses_deadline_month_and_keeps_completed_lessons(
+    db_sessions: Any, modules: Any, monkeypatch: Any
+) -> None:
+    f = await teacher_family(db_sessions, modules)
+    monkeypatch.setattr(crm, "local_today", lambda *args: date(2026, 12, 10))
+    parent = Driver(f, "500")
+    course, owner = f["primary"], f["users"]["999"]
+    async with db_sessions() as session, session.begin():
+        lesson = await crm.create_lesson(
+            session, owner, course.id, date(2026, 12, 3), None, status="completed"
+        )
+        internal = await crm.create_lesson(
+            session, owner, course.id, date(2026, 12, 4), None, status="completed"
+        )
+        await materials.create_material(
+            session,
+            owner,
+            course.subject_id,
+            "Teacher-only slide title",
+            "Private teacher notes",
+            [],
+            course.id,
+            kind="presentation",
+            visibility="teacher",
+            lesson_id=internal.id,
+        )
+        h = await crm.create_homework(
+            session,
+            owner,
+            course.subject_id,
+            "Cross-month homework",
+            "",
+            None,
+            course_id=course.id,
+            due_choice="2026-12-08",
+        )
+        h.assigned_on = date(2026, 11, 28)
+        assert lesson.status == "completed"
+    await parent.click(f"j:summary:{course.id}:0")
+    text = last_text(parent)
+    assert "Состоявшиеся уроки" in text and "03.12" in text and "04.12" in text
+    assert "Cross-month homework" in text and "Срок прошёл" in text
+    assert "Teacher-only slide title" not in text
+    assert "Тема пока не записана" not in text and "Проверочные" not in text
+    await parent.click(f"j:summary:{course.id}:-1")
+    assert "Cross-month homework" not in last_text(parent)

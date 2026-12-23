@@ -118,6 +118,21 @@ async def homework_labels(
     return result
 
 
+def weekly_homework(label: tuple[str, str]) -> str:
+    count, accepted = label
+    if count == "Нет":
+        return "—"
+    if accepted == "Да":
+        return "Принято"
+    if " из " in accepted:
+        return (
+            accepted.replace(" · доработка", " принято · доработка")
+            if " · " in accepted
+            else accepted + " принято"
+        )
+    return "Нужна доработка" if "доработка" in accepted else "Ещё не принято"
+
+
 async def own_week_page(
     message: Message,
     app: Application,
@@ -136,7 +151,7 @@ async def own_week_page(
     start = crm.week_start(today) + timedelta(weeks=offset)
     views = await crm.list_lessons(session, actor, start, start + timedelta(days=6), own_only=True)
     ids = {s.student_id for s in profiles}
-    views = [v for v in views if v.student.student_id in ids]
+    views = [v for v in views if v.student.student_id in ids and not v.lesson.cancellation_reason]
     first = ui.page_offset(page, OWN_WEEK_SIZE)
     selected = views[first : first + OWN_WEEK_SIZE]
     homework = await homework_labels(session, actor, selected)
@@ -149,7 +164,7 @@ async def own_week_page(
         cell = (
             when,
             ui.lesson_calendar_label(lesson, short(v.student.name + " · " + v.subject.name, 64)),
-            *homework[lesson.id],
+            weekly_homework(homework[lesson.id]),
         )
         cells.append(BoldRow(cell) if lesson.scheduled_date == today else cell)
         rows.append(
@@ -180,22 +195,14 @@ async def own_week_page(
             ],
         ]
     )
-    summary = (
-        "Только ваши занятия: " + ", ".join(s.name for s in profiles[:4]) + ". "
-        if profiles
-        else "Своих курсов пока нет. "
-    )
-    summary += (
-        "ДЗ — задания со сроком к уроку. Принятие отмечает преподаватель; "
-        "загрузка в бот не обязательна."
-    )
+    rows.append([ui.button("Выходные", "h:dates")])
     await send_panel(
         message,
         f"Мои занятия · {start:%d.%m}–{start + timedelta(days=6):%d.%m.%Y}"
         f" · {week_label(app, start)}",
-        [Table(("Когда", "Ученик · предмет", "Задания", "Принято"), cells)] if cells else [],
+        [Table(("Когда", "Ученик · предмет", "ДЗ к уроку"), cells)] if cells else [],
         ui.keyboard(rows, "d:home"),
-        summary=summary if views else "На эту неделю ваших занятий нет. " + summary,
+        summary="" if views else "На эту неделю ваших занятий нет.",
         replace=replace,
     )
 
@@ -308,6 +315,8 @@ async def day_page(
             start and start + timedelta(minutes=v.lesson.duration_minutes or 45) <= now
         )
 
+    day_off = {v.student.student_id for v in views if v.lesson.cancellation_reason == "holiday"}
+    views = [v for v in views if not v.lesson.cancellation_reason]
     schools = [v for v in views if school_lesson(v) and v.lesson.status != "cancelled"]
     ordinary = [v for v in views if not school_lesson(v)]
     remaining = [v for v in ordinary if not past(v) or v.lesson.status == "missed"]
@@ -376,6 +385,10 @@ async def day_page(
                 text = (
                     "На сегодня больше занятий нет" if is_today and not history else "Занятий нет"
                 )
+                if profile.student_id in day_off and not any(
+                    v.student.student_id == profile.student_id for v in views
+                ):
+                    text = "Выходной"
                 empty = ("—", text, "—", "—") if own else ("—", text)
                 result.append(Table(columns, [empty], caption))
         return result
@@ -591,7 +604,14 @@ async def week_page(
             + ui.lesson_calendar_label(v.lesson, v.subject.name, mark_completed=False)
             for v in extra
         ]
-        cell = (f"{ui.DAYS[n]} {day:%d.%m}", "; ".join(parts) or "Свободно")
+        holiday = any(
+            v.lesson.scheduled_date == day and v.lesson.cancellation_reason == "holiday"
+            for v in views
+        )
+        cell = (
+            f"{ui.DAYS[n]} {day:%d.%m}",
+            "; ".join(parts) or ("Выходной" if holiday else "Свободно"),
+        )
         cells.append(BoldRow(cell) if day == today else cell)
         rows.append(
             [ui.button(f"{ui.DAYS[n]} · {day:%d.%m}", day_link(day, student, own, day < today))]
@@ -617,8 +637,7 @@ async def week_page(
             "На этой неделе предстоящих занятий больше нет. Открыта следующая неделя. "
             if advanced
             else ""
-        )
-        + "Нажмите день, чтобы открыть занятия.",
+        ),
         replace=replace,
     )
 

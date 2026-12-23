@@ -175,7 +175,10 @@ async def test_subject_material_upload_download_permissions_and_archive(
     await child.click(f"c:materials:{subject}:0")
     assert f"c:material:{item.id}" in links(cast(AsyncMock, child.message.answer).await_args)
     await child.click(f"c:materialfiles:{item.id}")
-    cast(AsyncMock, child.message.answer_document).assert_awaited_once_with("document-file-id")
+    sent = cast(AsyncMock, child.message.answer_document)
+    sent.assert_awaited_once()
+    assert sent.await_args.args == ("document-file-id",)
+    assert f"c:material:{item.id}" in links(sent.await_args)
     await teacher.click(f"c:newmaterial:{subject}")
     await teacher.fill({"title": "Карта", "work": "Read"})
     await teacher.save()
@@ -263,7 +266,8 @@ async def test_material_links_count_only_visible_current_entries_and_hide_empty_
         assert f"c:materials:{subject_id}:0:all:{lesson.id}" in links(call)
         await reader.click(f"c:materials:{subject_id}:0:all:{lesson.id}")
         call = cast(AsyncMock, reader.message.answer).await_args
-        assert f"c:materials:{subject_id}:0:presentation:{lesson.id}" in links(call)
+        assert f"c:materials:{subject_id}:0:presentation:{lesson.id}" not in links(call)
+        assert "📎 К материалу прикреплён файл." not in call.args[0]
         assert f"c:material:{book.id}" not in links(call)
         assert f"c:materials:{subject_id}:0:textbook:0" not in links(call)
 

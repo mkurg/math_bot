@@ -180,6 +180,7 @@ class Lesson(TimestampMixin, Base):
     start_prompt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     followup_prompt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     missed_reason: Mapped[str | None] = mapped_column(String(24))
+    cancellation_reason: Mapped[str | None] = mapped_column(String(24))
     replaces_lesson_id: Mapped[int | None] = mapped_column(
         ForeignKey("lessons.id", ondelete="SET NULL"), unique=True
     )

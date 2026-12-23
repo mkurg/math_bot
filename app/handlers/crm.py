@@ -19,7 +19,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot import Application
-from app.crm import dashboard, ui
+from app.crm import dashboard, holidays, ui
 from app.crm import journal as journal_ui
 from app.crm import materials as material_ui
 from app.crm.homework_context import HomeworkContext
@@ -54,6 +54,11 @@ router = Router(name="crm")
 class Form(StatesGroup):
     value = State()
     confirm = State()
+
+
+class Holiday(StatesGroup):
+    dates = State()
+    selected = State()
 
 
 def field(
@@ -868,6 +873,9 @@ async def navigation_form(
         lesson = await crm.require_lesson(session, user, ident)
         crm.ensure_current_lesson(lesson)
         if action == "lessonmiss":
+            if not crm.lesson_has_started(lesson):
+                await holidays.single_page(message, session, user, ident)
+                return
             rows = [
                 [ui.button(label or "Без причины", f"c:markmiss:{ident}:{reason}")]
                 for reason, label in crm.MISSED_REASONS.items()
@@ -1507,6 +1515,8 @@ async def root_message(message: Message, app: Application, state: FSMContext) ->
                     await ui.students_page(message, session, user)
             elif text in {"Ученики", "Дети"}:
                 await ui.students_page(message, session, user)
+            elif text == "Прогресс":
+                await journal_ui.progress_picker(message, session, user)
             elif text == "Оплаты":
                 await dashboard.payments_page(message, session, user)
             elif text == "Ещё":
@@ -1588,6 +1598,134 @@ async def form_message(message: Message, app: Application, state: FSMContext) ->
 @router.message(Form.confirm)
 async def confirm_message(message: Message) -> None:
     await message.answer("Проверьте введённые данные и нажмите «Сохранить» или «Назад» для отмены.")
+
+
+async def holiday_dates_prompt(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(Holiday.dates)
+    await ui.send_page(
+        message,
+        "<b>Выходные</b>\nВведите даты через запятую. Например, 25.12, 01.01.2027, 07.01.2027.",
+        ui.keyboard([], "d:ownweek:0:0"),
+    )
+
+
+@router.message(Holiday.dates, F.text)
+async def holiday_dates(message: Message, app: Application, state: FSMContext) -> None:
+    try:
+        async with app.sessions() as session, session.begin():
+            user = await actor(session, message)
+            if user is None:
+                raise crm.AccessDenied("Расписание недоступно.")
+            crm.require_staff(user)
+            today = crm.local_today(app.settings.default_timezone)
+            days = sorted(
+                {
+                    parse_date(value, current_year=today.year)
+                    for value in (message.text or "").replace("\n", ",").split(",")
+                    if value.strip()
+                }
+            )
+            holidays.check_dates(days, today)
+            views = await holidays.candidates(session, user, days, own=True)
+            data = dict(
+                days=[day.isoformat() for day in days],
+                own=True,
+                selected=[v.lesson.id for v in views],
+                expected={str(v.lesson.id): v.lesson.scheduled_date.isoformat() for v in views},
+                token=secrets.token_hex(4),
+                page=0,
+            )
+            await state.set_state(Holiday.selected)
+            await state.set_data(data)
+            await holidays.bulk_page(message, session, user, data)
+    except (crm.AccessDenied, ValueError) as exc:
+        await message.answer(escape(str(exc)))
+
+
+@router.callback_query(F.data.startswith("h:"))
+async def holiday_action(callback: CallbackQuery, app: Application, state: FSMContext) -> None:
+    await callback.answer()
+    if not callback.message or not callback.data:
+        return
+    message = cast(Message, callback.message)
+    key, *args = callback.data.split(":")[1:]
+    try:
+        async with app.sessions() as session, session.begin():
+            user = await callback_actor(session, callback)
+            if user is None:
+                raise crm.AccessDenied("Расписание недоступно.")
+            crm.require_staff(user)
+            if key == "dates":
+                await holiday_dates_prompt(message, state)
+                return
+            if key == "lesson":
+                await state.clear()
+                await holidays.single_page(message, session, user, int(args[0]))
+                return
+            if key == "cancel":
+                ident, day, reason = int(args[0]), date.fromisoformat(args[1]), args[2]
+                lessons = await crm.cancel_lessons(
+                    session, user, [ident], reason, expected_days={ident: day}
+                )
+            else:
+                data = await state.get_data()
+                if await state.get_state() != Holiday.selected.state or key != data.get("token"):
+                    raise ValueError("Список устарел. Откройте «Выходные» заново.")
+                action = args[0]
+                if action == "scope":
+                    crm.require_admin(user)
+                    data.update(own=not data["own"], page=0)
+                elif action == "page":
+                    data["page"] = max(0, int(args[1]))
+                elif action == "toggle":
+                    ident = int(args[1])
+                    views = await holidays.candidates(
+                        session,
+                        user,
+                        [date.fromisoformat(day) for day in data["days"]],
+                        own=data["own"],
+                    )
+                    v = next((v for v in views if v.lesson.id == ident), None)
+                    if v is None:
+                        raise ValueError("Занятие больше недоступно.")
+                    if ident in data["selected"]:
+                        data["selected"].remove(ident)
+                    else:
+                        data["selected"].append(ident)
+                        data["expected"][str(ident)] = v.lesson.scheduled_date.isoformat()
+                elif action != "save":
+                    raise ValueError("Кнопка устарела.")
+                if action != "save":
+                    await state.set_data(data)
+                    await holidays.bulk_page(message, session, user, data)
+                    return
+                views = await holidays.candidates(
+                    session,
+                    user,
+                    [date.fromisoformat(day) for day in data["days"]],
+                    own=data["own"],
+                )
+                shown = {v.lesson.id for v in views}
+                selection = [ident for ident in data["selected"] if ident in shown]
+                if not selection:
+                    raise ValueError("Выберите занятия для отмены.")
+                lessons = await crm.cancel_lessons(
+                    session,
+                    user,
+                    selection,
+                    "holiday",
+                    expected_days={
+                        i: date.fromisoformat(data["expected"][str(i)]) for i in selection
+                    },
+                )
+        await state.clear()
+        async with app.sessions() as session, session.begin():
+            await holidays.receipt(
+                message, session, lessons, lessons[0].cancellation_reason or "other"
+            )
+    except (crm.AccessDenied, ValueError) as exc:
+        await message.answer(escape(str(exc)), reply_markup=ui.keyboard([], "d:ownweek:0:0"))
 
 
 @router.callback_query(F.data.startswith("c:"))

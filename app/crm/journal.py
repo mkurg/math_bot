@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
 from html import escape
 from typing import Any
 
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message
-from sqlalchemy import func, select
+from aiogram.types import InlineKeyboardButton, Message
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot import Application
@@ -47,6 +48,45 @@ async def header(session: AsyncSession, actor: User, course_id: int) -> tuple[Co
 
 def manages(actor: User, course: Course) -> bool:
     return actor.role == "admin" or (actor.role == "teacher" and course.teacher_user_id == actor.id)
+
+
+async def available_sections(
+    session: AsyncSession, actor: User, subject_id: int, course_id: int | None = None
+) -> tuple[bool, bool]:
+    courses = select(Course.id).where(Course.subject_id == subject_id)
+    if course_id is not None:
+        courses = courses.where(Course.id == course_id)
+    can_manage = actor.role == "admin" or (
+        actor.role == "teacher"
+        and bool(await session.scalar(courses.where(Course.teacher_user_id == actor.id).limit(1)))
+    )
+    if actor.role == "teacher":
+        ss = await session.get(StudentSubject, subject_id)
+        if not ss or not await crm.can_read_family_homework(session, actor, ss.student_id):
+            courses = courses.where(Course.teacher_user_id == actor.id)
+            if not can_manage:
+                return False, False
+    plan = await session.scalar(
+        select(CourseTopic.id)
+        .where(CourseTopic.course_id.in_(courses), CourseTopic.is_active.is_(True))
+        .limit(1)
+    )
+    if not plan and not can_manage:
+        visible = await materials.current_query(session, actor, subject_id)
+        plan = await session.scalar(
+            visible.with_only_columns(SubjectMaterial.id)
+            .where(
+                SubjectMaterial.kind == "plan",
+                or_(SubjectMaterial.course_id.is_(None), SubjectMaterial.course_id.in_(courses)),
+            )
+            .limit(1)
+        )
+    assessments = await session.scalar(
+        select(Homework.id)
+        .where(Homework.course_id.in_(courses), Homework.kind == "assessment")
+        .limit(1)
+    )
+    return can_manage or bool(plan), bool(assessments)
 
 
 async def choose_course(
@@ -120,44 +160,36 @@ async def history_page(
         )
     ).all()
     lines = [f"<b>Что прошли</b>\n{title}"]
-    rows = []
+    rows: list[list[InlineKeyboardButton]] = []
+    presentations = await presentation_titles(
+        session, actor, course.subject_id, [lesson.id for lesson, _ in records[:SIZE]]
+    )
     for lesson, outcome in records[:SIZE]:
-        day = outcome.taught_on if outcome else lesson.scheduled_date
-        visible_materials = await materials.visible_query(session, actor, course.subject_id)
-        presentation = await session.scalar(
-            visible_materials.where(
-                SubjectMaterial.lesson_id == lesson.id, SubjectMaterial.kind == "presentation"
-            )
-            .order_by(SubjectMaterial.id.desc())
-            .limit(1)
-        )
-        topics = (
-            outcome.actual_topics
-            if outcome
-            else lesson.topic or (presentation.title if presentation else "Тема не записана")
-        )
-        lines.append(f"\n<b>{day:%d.%m.%Y}</b> · {escape(short(topics, 220))}")
-        lines.append(
-            escape(short(outcome.observation, 180))
-            if outcome and outcome.observation
-            else "Результат пока не зафиксирован."
-        )
-        if not outcome and presentation and not lesson.topic:
-            lines.append(
-                "Тема указана по презентации; что успели пройти, преподаватель ещё не уточнил."
-            )
-        if not presentation:
-            lines.append("Презентация пока не добавлена.")
-        rows.append([ui.button(f"{day:%d.%m} · {short(topics, 45)}", f"j:outcome:{lesson.id}")])
+        item = lesson_detail(lesson, outcome, presentations.get(lesson.id))
+        title_line = f"<b>{item.day:%d.%m}</b>"
+        if item.topic:
+            title_line += " · " + escape(short(item.topic, 220))
+            if item.source:
+                title_line += f" ({item.source})"
+        lines.append(title_line)
+        if outcome and outcome.observation:
+            lines.append(escape(short(outcome.observation, 180)))
+        caption = f"{item.day:%d.%m}" + (f" · {short(item.topic, 45)}" if item.topic else "")
+        button = ui.button(caption, f"j:outcome:{lesson.id}")
+        if not item.topic and rows and len(rows[-1]) == 1 and len(rows[-1][0].text) == 5:
+            rows[-1].append(button)
+        else:
+            rows.append([button])
     if not records:
-        lines.append("\nПодтверждённых состоявшихся уроков пока нет. План доступен отдельно.")
+        lines.append("\nПодтверждённых проведённых уроков пока нет.")
     rows += nav_rows(f"j:history:{course_id}", page, len(records) > SIZE)
-    rows += [
+    program, _ = await available_sections(session, actor, course.subject_id, course_id)
+    rows.append(
         [
-            ui.button("Программа", f"j:program:{course_id}:0"),
+            *([ui.button("Программа", f"j:program:{course_id}:0")] if program else []),
             ui.button("Итоги месяца", f"j:summary:{course_id}:0"),
         ]
-    ]
+    )
     if manages(actor, course):
         rows.append([ui.button("Выбрать урок для итогов", f"j:picklesson:{course_id}:outcome:0")])
     await ui.send_page(
@@ -174,24 +206,28 @@ async def outcome_page(
     course, title = await header(session, actor, lesson.course_id)
     outcome = await session.get(LessonOutcome, lesson_id)
     day = outcome.taught_on if outcome else lesson.scheduled_date
-    text = f"<b>Итоги урока</b>\n{title}\n{day:%d.%m.%Y}"
+    text = f"<b>Итоги урока</b>\n{day:%d.%m.%Y} · {title.replace(chr(10), ' · ')}"
     if outcome:
         for label, value in (
             ("Что прошли", outcome.actual_topics),
             ("Наблюдение преподавателя", outcome.observation),
             ("Дальше", outcome.next_step),
         ):
-            text += f"\n\n<b>{label}</b>\n" + ui.escaped_text(value or "Пока не записано")
+            if value:
+                text += f"\n\n<b>{label}</b>\n" + ui.escaped_text(value)
     else:
-        text += "\n\nИтоги ещё не записаны. Плановая тема не означает, что её успели пройти."
-    rows = [
-        *await ui.lesson_material_rows(session, actor, course.subject_id, lesson_id),
-        [ui.button("Задания к уроку", f"c:lessonhwlist:{lesson_id}:0")],
-    ]
+        presentations = await presentation_titles(session, actor, course.subject_id, [lesson.id])
+        detail = lesson_detail(lesson, None, presentations.get(lesson.id))
+        if detail.topic:
+            text += f"\n\n{escape(detail.source.capitalize())}: {escape(short(detail.topic, 220))}"
+    rows = []
     if manages(actor, course):
-        rows.append([ui.button("Записать / изменить итоги", f"j:editoutcome:{lesson_id}")])
-        if outcome and lesson.status == "completed":
-            rows.append([ui.button("Отметить темы программы", f"j:linktopics:{lesson_id}:0")])
+        label = "Изменить итоги" if outcome else "Записать итоги"
+        rows.append([ui.button(label, f"j:editoutcome:{lesson_id}")])
+    rows.extend(await ui.lesson_material_rows(session, actor, course.subject_id, lesson_id))
+    rows.append([ui.button("Задания к уроку", f"c:lessonhwlist:{lesson_id}:0")])
+    if manages(actor, course) and outcome and lesson.status == "completed":
+        rows.append([ui.button("Отметить темы программы", f"j:linktopics:{lesson_id}:0")])
     await ui.send_page(message, text, ui.keyboard(rows, f"j:history:{course.id}:0"))
 
 
@@ -210,10 +246,7 @@ async def program_page(
             .limit(SIZE + 1)
         )
     ).all()
-    lines = [
-        f"<b>Программа</b>\n{title}\n\nДаты — ориентир. "
-        "Пройденное отмечает преподаватель по итогам уроков."
-    ]
+    lines = [f"<b>Программа</b>\n{title}"]
     rows = []
     for topic in topics[:SIZE]:
         links = (
@@ -244,11 +277,19 @@ async def program_page(
             lines.append("Занимались: " + ", ".join(f"{day:%d.%m.%Y}" for _, day in links))
         rows.append([ui.button(short(topic.title, 60), f"j:topic:{topic.id}")])
     if not topics:
-        lines.append(
-            "\nПрограмма пока не добавлена. История проведённых уроков сохраняется отдельно."
-        )
+        lines.append("\nПрограмма пока не добавлена.")
     rows += nav_rows(f"j:program:{course_id}", page, len(topics) > SIZE)
-    rows.append([ui.button("План PDF и материалы", f"c:materials:{course.subject_id}:0:plan:0")])
+    visible = await materials.current_query(session, actor, course.subject_id)
+    plan = await session.scalar(
+        visible.with_only_columns(SubjectMaterial.id)
+        .where(
+            SubjectMaterial.kind == "plan",
+            or_(SubjectMaterial.course_id == course_id, SubjectMaterial.course_id.is_(None)),
+        )
+        .limit(1)
+    )
+    if plan:
+        rows.append([ui.button("План PDF", f"c:materials:{course.subject_id}:0:plan:0")])
     if manages(actor, course):
         rows.append([ui.button("Добавить тему", f"j:edittopic:{course.id}:0")])
     await ui.send_page(
@@ -263,108 +304,263 @@ def month_period(offset: int, today: date) -> tuple[date, date]:
     return first, following
 
 
+@dataclass
+class JournalLesson:
+    day: date
+    topic: str
+    source: str
+
+
+def lesson_detail(
+    lesson: Lesson, outcome: LessonOutcome | None, presentation: str | None
+) -> JournalLesson:
+    if outcome:
+        return JournalLesson(outcome.taught_on, outcome.actual_topics, "")
+    if lesson.topic:
+        return JournalLesson(lesson.scheduled_date, lesson.topic, "по плану")
+    return JournalLesson(
+        lesson.scheduled_date, presentation or "", "по презентации" if presentation else ""
+    )
+
+
+async def presentation_titles(
+    session: AsyncSession, actor: User, subject_id: int, lesson_ids: list[int]
+) -> dict[int, str]:
+    if not lesson_ids:
+        return {}
+    query = await materials.current_query(session, actor, subject_id)
+    entries = (
+        await session.execute(
+            query.with_only_columns(SubjectMaterial.lesson_id, SubjectMaterial.title)
+            .where(
+                SubjectMaterial.lesson_id.in_(lesson_ids), SubjectMaterial.kind == "presentation"
+            )
+            .order_by(SubjectMaterial.id)
+        )
+    ).tuples()
+    return {ident: title for ident, title in entries if ident is not None}
+
+
+@dataclass
+class DatedTask:
+    homework: Homework
+    due: date | None
+
+    def label(self, today: date) -> str:
+        status = self.homework.status
+        if status == "assigned" and self.due is not None and self.due < today:
+            return "Срок прошёл · ещё не принято"
+        if status == "submitted":
+            return "На проверке"
+        return journal.acceptance_label(self.homework)
+
+
+def task_counts(tasks: list[DatedTask], today: date) -> str:
+    if not tasks:
+        return ""
+    accepted = sum(t.homework.status == "checked" for t in tasks)
+    labels = [f"{accepted} из {len(tasks)} принято"]
+    for status, label in (
+        ("На проверке", "на проверке"),
+        ("Срок прошёл · ещё не принято", "срок прошёл"),
+        ("Нужна доработка", "на доработке"),
+        ("Ещё не принято", "предстоит"),
+    ):
+        count = sum(t.label(today) == status for t in tasks)
+        if count:
+            labels.append(f"{label}: {count}")
+    return " · ".join(labels)
+
+
+async def course_lessons(
+    session: AsyncSession, actor: User, course: Course, first: date, following: date
+) -> list[tuple[JournalLesson, LessonOutcome | None]]:
+    day = func.coalesce(LessonOutcome.taught_on, Lesson.scheduled_date)
+    records = (
+        await session.execute(
+            select(Lesson, LessonOutcome)
+            .outerjoin(LessonOutcome, LessonOutcome.lesson_id == Lesson.id)
+            .where(
+                Lesson.course_id == course.id,
+                Lesson.status == "completed",
+                Lesson.is_superseded.is_(False),
+                day >= first,
+                day < following,
+            )
+            .order_by(day, Lesson.id)
+        )
+    ).all()
+    titles = await presentation_titles(
+        session, actor, course.subject_id, [lesson.id for lesson, _ in records]
+    )
+    return [
+        (lesson_detail(lesson, outcome, titles.get(lesson.id)), outcome)
+        for lesson, outcome in records
+    ]
+
+
+async def dated_homework(session: AsyncSession, course_ids: list[int]) -> list[DatedTask]:
+    tasks = (
+        await session.scalars(
+            select(Homework)
+            .where(
+                Homework.course_id.in_(course_ids),
+                Homework.kind == "homework",
+                Homework.status != "cancelled",
+            )
+            .order_by(Homework.id)
+        )
+    ).all()
+    dated = [DatedTask(h, (await crm.homework_deadline(session, h))[0]) for h in tasks]
+    return sorted(dated, key=lambda t: (t.due or date.max, t.homework.id))
+
+
+def month_tasks(items: list[DatedTask], first: date, following: date) -> list[DatedTask]:
+    return [t for t in items if t.due is not None and first <= t.due < following]
+
+
 async def summary_page(
     message: Message, session: AsyncSession, actor: User, course_id: int, offset: int = 0
 ) -> None:
     course, title = await header(session, actor, course_id)
     if abs(offset) > 120:
         raise ValueError("Выберите месяц в пределах десяти лет.")
-    first, following = month_period(offset, crm.local_today(course.timezone))
-    outcomes = (
-        await session.scalars(
-            select(LessonOutcome)
-            .join(Lesson, Lesson.id == LessonOutcome.lesson_id)
-            .where(
-                Lesson.course_id == course.id,
-                Lesson.status == "completed",
-                Lesson.is_superseded.is_(False),
-                LessonOutcome.taught_on >= first,
-                LessonOutcome.taught_on < following,
-            )
-            .order_by(LessonOutcome.taught_on, LessonOutcome.lesson_id)
+    today = crm.local_today(course.timezone)
+    first, following = month_period(offset, today)
+    records = await course_lessons(session, actor, course, first, following)
+    dated = await dated_homework(session, [course.id])
+    tasks = month_tasks(dated, first, following)
+    lines = [f"<b>Итоги · {first:%m.%Y}</b>\n{title}"]
+    if records:
+        lines.append("\n<b>Состоявшиеся уроки</b>")
+    for item, _ in records:
+        line = f"{item.day:%d.%m}"
+        if item.topic:
+            line += " · " + escape(short(item.topic, 170))
+            if item.source:
+                line += f" ({item.source})"
+        lines.append(line)
+    last = next((outcome for _, outcome in reversed(records) if outcome), None)
+    if last and last.observation:
+        lines.append(
+            f"\n<b>Наблюдение преподавателя</b>\n{ui.escaped_text(short(last.observation, 500))}"
         )
-    ).all()
-    tasks = (
-        await session.scalars(
-            select(Homework).where(
-                Homework.course_id == course.id,
-                Homework.assigned_on >= first,
-                Homework.assigned_on < following,
-            )
-        )
-    ).all()
-    lines = [f"<b>Итоги · {first:%m.%Y}</b>\n{title}\n\n<b>Что изучали</b>"]
-    lines += [f"{r.taught_on:%d.%m} · {escape(short(r.actual_topics, 170))}" for r in outcomes]
-    if not outcomes:
-        lines.append("Фактические итоги за этот месяц пока не записаны.")
-    legacy_lessons = (
-        await session.scalars(
-            select(Lesson)
-            .outerjoin(LessonOutcome, LessonOutcome.lesson_id == Lesson.id)
-            .where(
-                Lesson.course_id == course.id,
-                Lesson.status == "completed",
-                Lesson.is_superseded.is_(False),
-                Lesson.scheduled_date >= first,
-                Lesson.scheduled_date < following,
-                LessonOutcome.lesson_id.is_(None),
-            )
-            .order_by(Lesson.scheduled_date)
-        )
-    ).all()
-    if legacy_lessons:
-        lines.append("\n<b>Состоявшиеся уроки · итоги ещё не уточнены</b>")
-        visible_materials = await materials.visible_query(session, actor, course.subject_id)
-        for lesson in legacy_lessons:
-            presentation_title = await session.scalar(
-                visible_materials.with_only_columns(SubjectMaterial.title)
-                .where(
-                    SubjectMaterial.lesson_id == lesson.id, SubjectMaterial.kind == "presentation"
-                )
-                .order_by(SubjectMaterial.id.desc())
-                .limit(1)
-            )
-            label = lesson.topic or presentation_title or "Тема пока не записана"
-            lines.append(f"{lesson.scheduled_date:%d.%m} · {escape(short(label, 170))}")
-        lines.append("Название материала показывает подготовленную тему, а не объём пройденного.")
-    if outcomes:
-        last = outcomes[-1]
-        lines += [
-            "\n<b>По последней записи преподавателя</b>",
-            ui.escaped_text(short(last.observation, 500) or "Результат пока не зафиксирован."),
-            "\n<b>Дальше</b>",
-            ui.escaped_text(short(last.next_step, 400) or "Пока не записано."),
-        ]
-    for kind, label in (
-        ("homework", "Домашки, выданные в этом месяце"),
-        ("assessment", "Проверочные, назначенные в этом месяце"),
-    ):
-        items = [h for h in tasks if h.kind == kind]
-        lines += [
-            f"\n<b>{label}</b>",
-            f"Принято: {sum(h.status == 'checked' for h in items)} из {len(items)}. "
-            f"Ещё не закрыто: {sum(h.status not in {'checked', 'cancelled'} for h in items)}. "
-            f"Снято: {sum(h.status == 'cancelled' for h in items)}.",
-        ]
-        if kind == "assessment":
-            lines += [
-                f"{escape(short(h.title, 80))}: "
-                f"{h.grade if h.grade is not None else 'без оценки'} · "
-                f"{journal.acceptance_label(h)}"
-                for h in items[:5]
-            ]
-    rows = [
+    if last and last.next_step:
+        lines.append(f"\n<b>Дальше</b>\n{ui.escaped_text(short(last.next_step, 400))}")
+    rows = []
+    if tasks:
+        lines += ["\n<b>Домашки со сроком в этом месяце</b>", task_counts(tasks, today)]
+        for task in tasks[:SIZE]:
+            h = task.homework
+            assert task.due is not None
+            lines.append(f"{task.due:%d.%m} · {escape(short(h.title, 100))} · {task.label(today)}")
+            rows.append([ui.button(short(h.title, 60), f"c:homework:{h.id}:course:{course.id}:0")])
+    if not records and not tasks:
+        lines.append("\nЗа этот месяц записей пока нет.")
+    rows += [
+        [ui.button("Все домашки курса", f"c:coursehwlist:{course.id}:0")],
+        [ui.button("Уроки и материалы", f"j:history:{course.id}:0")],
+    ]
+    program, assessments = await available_sections(session, actor, course.subject_id, course.id)
+    if program:
+        rows.append([ui.button("Программа", f"j:program:{course.id}:0")])
+    if assessments:
+        rows.append([ui.button("Проверочные", f"j:assessments:{course.id}:0")])
+    rows.append(
         [
             ui.button("← Месяц", f"j:summary:{course.id}:{offset - 1}"),
             ui.button("Месяц →", f"j:summary:{course.id}:{offset + 1}"),
-        ],
-        [ui.button("Уроки и материалы", f"j:history:{course.id}:0")],
-        [ui.button("Незакрытые задания", f"j:revisioncourse:{course.id}:0")],
-        [ui.button("Программа", f"j:program:{course.id}:0")],
-    ]
+        ]
+    )
+    if actor.role == "parent":
+        ss = await crm.require_subject(session, actor, course.subject_id, read_only=True)
+        rows.append([ui.button("К прогрессу", f"j:studentreport:{ss.student_id}:{offset}:0")])
     await ui.send_page(
         message, "\n".join(lines), ui.keyboard(rows, f"c:subject:{course.subject_id}")
     )
+
+
+async def progress_picker(message: Message, session: AsyncSession, actor: User) -> None:
+    profiles = await crm.visible_students(session, actor, schedule=True)
+    if len(profiles) == 1:
+        await student_report(message, session, actor, profiles[0].student_id, 0, 0)
+        return
+    rows = [[ui.button(p.name, f"j:studentreport:{p.student_id}:0:0")] for p in profiles]
+    await ui.send_page(message, "<b>Прогресс</b>", ui.keyboard(rows))
+
+
+async def student_report(
+    message: Message, session: AsyncSession, actor: User, student_id: int, offset: int, page: int
+) -> None:
+    if abs(offset) > 120:
+        raise ValueError("Выберите месяц в пределах десяти лет.")
+    profile = await crm.require_student(session, actor, student_id, schedule=True)
+    today = crm.local_today(profile.timezone)
+    first, following = month_period(offset, today)
+    query = (
+        select(Course, Subject)
+        .join(StudentSubject, StudentSubject.id == Course.subject_id)
+        .join(Subject, Subject.code == StudentSubject.subject_code)
+        .where(StudentSubject.student_id == student_id)
+    )
+    if actor.role == "teacher" and not await crm.can_read_family_homework(
+        session, actor, student_id
+    ):
+        query = query.where(Course.teacher_user_id == actor.id)
+    courses = (
+        await session.execute(query.order_by(Course.is_active.desc(), Subject.name, Course.id))
+    ).all()
+    dated = await dated_homework(session, [course.id for course, _ in courses])
+    tasks = month_tasks(dated, first, following)
+    overdue = sum(t.label(today) == "Срок прошёл · ещё не принято" for t in dated)
+    active = []
+    for course, subject in courses:
+        records = await course_lessons(session, actor, course, first, following)
+        details = [item for item, _ in records if item.topic]
+        relevant = [t for t in tasks if t.homework.course_id == course.id]
+        if records or relevant:
+            active.append((course, subject, records, details, relevant))
+    lines = [f"<b>Прогресс · {escape(profile.name)} · {first:%m.%Y}</b>"]
+    if tasks:
+        lines += ["\n<b>Домашки со сроком в этом месяце</b>", task_counts(tasks, today)]
+    if not active:
+        lines.append("\nЗа этот месяц записей пока нет.")
+    rows = []
+    for course, subject, records, details, relevant in active[page * SIZE : (page + 1) * SIZE]:
+        label = subject.name
+        if sum(item[1].code == subject.code for item in active) > 1:
+            label += " · " + course.teacher_name
+        lines.append(f"\n<b>{escape(label)}</b>")
+        for source, heading in (
+            ("", "Что прошли"),
+            ("по презентации", "По презентациям"),
+            ("по плану", "По плану"),
+        ):
+            labels = list(
+                dict.fromkeys(short(item.topic, 65) for item in details if item.source == source)
+            )
+            if labels:
+                lines.append(f"{heading}: {escape(', '.join(labels[-3:]))}")
+        if records and not details:
+            lines.append(f"Состоявшихся уроков: {len(records)}")
+        if relevant:
+            lines.append("Домашки · " + task_counts(relevant, today))
+        rows.append([ui.button(short(label, 65), f"j:summary:{course.id}:{offset}")])
+    rows += nav_rows(
+        f"j:studentreport:{student_id}:{offset}", page, len(active) > (page + 1) * SIZE
+    )
+    if overdue:
+        rows.append([ui.button(f"Срок прошёл · {overdue}", f"j:overdue:{student_id}:0")])
+    rows.append([ui.button("Все домашки", f"c:hwlist:{student_id}:0:0")])
+    rows.append(
+        [
+            ui.button("← Месяц", f"j:studentreport:{student_id}:{offset - 1}:0"),
+            ui.button("Месяц →", f"j:studentreport:{student_id}:{offset + 1}:0"),
+        ]
+    )
+    if len(await crm.visible_students(session, actor, schedule=True)) > 1:
+        rows.append([ui.button("Сменить ребёнка", "j:progress:0")])
+    await ui.send_page(message, "\n".join(lines), ui.keyboard(rows, f"c:student:{student_id}"))
 
 
 async def assessments_page(
@@ -406,6 +602,7 @@ async def revision_page(
     *,
     course_id: int = 0,
     all_courses: bool = False,
+    overdue: bool = False,
 ) -> None:
     profile = await crm.require_student(session, actor, student_id, schedule=True)
     query = (
@@ -425,16 +622,17 @@ async def revision_page(
         )
     elif actor.role == "teacher":
         query = query.where(crm.teacher_homework_scope(actor.id))
+    if overdue:
+        query = query.where(Homework.kind == "homework", Homework.status == "assigned")
     items = list((await session.scalars(query)).all())
     deadlines = {h.id: await crm.homework_deadline(session, h) for h in items}
     # A classroom assessment has no homework deadline; its lesson remains visible on its card.
     items.sort(key=lambda h: (deadlines[h.id][0] or date.max, h.id))
     today = crm.local_today(profile.timezone)
-    lines = [
-        f"<b>Незакрытые задания · {escape(profile.name)}</b>",
-        "Отсутствие принятия не означает, что работа не выполнена.",
-        f"\nВсего: {len(items)}. Нужна доработка: {sum(h.status == 'revision' for h in items)}.",
-    ]
+    if overdue:
+        items = [h for h in items if (due := deadlines[h.id][0]) is not None and due < today]
+    label = "Срок прошёл" if overdue else "Незакрытые задания"
+    lines = [f"<b>{label} · {escape(profile.name)}</b>"]
     rows = []
     for h in items[ui.page_offset(page, SIZE) : ui.page_offset(page, SIZE) + SIZE]:
         due = deadlines[h.id][0]
@@ -443,8 +641,7 @@ async def revision_page(
         )
         if due:
             lines.append(
-                ("Срок прошёл, принятие не отмечено · " if due < today else "К: ")
-                + f"{due:%d.%m.%Y}"
+                f"К {due:%d.%m.%Y}" + (" · срок прошёл" if due < today and not overdue else "")
             )
         elif h.kind == "assessment" and h.assessment_mode == "lesson":
             lines.append("Проверочная на уроке; в долг автоматически не записывается.")
@@ -456,8 +653,10 @@ async def revision_page(
         if course_id
         else f"j:revision:{student_id}:{int(all_courses)}"
     )
+    if overdue:
+        prefix = f"j:overdue:{student_id}"
     rows += nav_rows(prefix, page, len(items) > (page + 1) * SIZE)
-    if actor.role in {"admin", "teacher"}:
+    if actor.role in {"admin", "teacher"} and not overdue:
         rows.append(
             [
                 ui.button(
@@ -470,7 +669,8 @@ async def revision_page(
             [ui.button("Записать итог ревизии", f"c:newnote:{student_id}")],
             [ui.button("История ревизий", f"c:notes:{student_id}:0")],
         ]
-    await ui.send_page(message, "\n".join(lines), ui.keyboard(rows, f"c:student:{student_id}"))
+    back = f"j:studentreport:{student_id}" if overdue else f"c:student:{student_id}"
+    await ui.send_page(message, "\n".join(lines), ui.keyboard(rows, back))
 
 
 async def save_form(session: AsyncSession, actor: User, data: dict[str, Any]) -> tuple[str, int]:
@@ -578,61 +778,21 @@ async def navigate(
             [field("query", "Название или тема материала")],
             "Найти материал",
         )
+    elif action == "progress":
+        await progress_picker(message, session, actor)
     elif action == "studentreport":
-        profile = await crm.require_student(session, actor, ident, schedule=True)
-        query = (
-            select(Course)
-            .join(StudentSubject, StudentSubject.id == Course.subject_id)
-            .where(StudentSubject.student_id == ident)
+        await student_report(
+            message,
+            session,
+            actor,
+            ident,
+            int(rest[1]) if len(rest) > 1 else 0,
+            int(rest[2]) if len(rest) > 2 else 0,
         )
-        if actor.role == "teacher" and not await crm.can_read_family_homework(
-            session, actor, ident
-        ):
-            query = query.where(Course.teacher_user_id == actor.id)
-        courses = (await session.scalars(query.order_by(Course.is_active.desc(), Course.id))).all()
-        rows, lines = [], [f"<b>Итоги по предметам · {escape(profile.name)}</b>"]
-        for course in courses:
-            ss = await session.get(StudentSubject, course.subject_id)
-            assert ss
-            subject = await session.get(Subject, ss.subject_code)
-            assert subject
-            last = await session.scalar(
-                select(LessonOutcome)
-                .join(Lesson, Lesson.id == LessonOutcome.lesson_id)
-                .where(
-                    Lesson.course_id == course.id,
-                    Lesson.status == "completed",
-                    Lesson.is_superseded.is_(False),
-                )
-                .order_by(LessonOutcome.taught_on.desc())
-                .limit(1)
-            )
-            tasks = (
-                await session.scalars(
-                    select(Homework).where(
-                        Homework.course_id == course.id,
-                        Homework.status.not_in(("checked", "cancelled")),
-                    )
-                )
-            ).all()
-            lines.append(
-                f"\n<b>{escape(subject.name)} · {escape(course.teacher_name)}</b>\n"
-                + (
-                    f"{last.taught_on:%d.%m.%Y} · {escape(short(last.actual_topics, 150))}"
-                    if last
-                    else "Фактические итоги пока не записаны."
-                )
-                + f"\nНезакрытых заданий: {len(tasks)}"
-            )
-            rows.append(
-                [
-                    ui.button(
-                        short(subject.name + " · " + course.teacher_name, 60),
-                        f"j:summary:{course.id}:0",
-                    )
-                ]
-            )
-        await ui.send_page(message, "\n".join(lines), ui.keyboard(rows, f"c:student:{ident}"))
+    elif action == "overdue":
+        await revision_page(
+            message, session, actor, ident, int(rest[1]), all_courses=True, overdue=True
+        )
     elif action in {"history", "program", "summary", "assessments"}:
         await course_page(
             message, session, actor, ident, action, int(rest[1]) if len(rest) > 1 else 0

@@ -28,6 +28,13 @@ async def upload(driver: Driver, kind: str) -> None:
     await handlers.form_message(driver.message, driver.family["app"], driver.state)
 
 
+def assert_delivery(method: AsyncMock, kind: str, target: str) -> None:
+    method.assert_awaited_once()
+    call = method.await_args
+    assert call and call.args == (kind + "-file-id",)
+    assert call.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == target
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["audio", "video", "voice", "video_note", "animation"])
 async def test_native_media_survives_homework_submission_and_family_delivery(
@@ -55,7 +62,7 @@ async def test_native_media_survives_homework_submission_and_family_delivery(
     for reader in (child, parent):
         await reader.click(f"c:files:{h.id}:0")
         method = cast(AsyncMock, getattr(reader.message, "answer_" + kind))
-        method.assert_awaited_once_with(kind + "-file-id")
+        assert_delivery(method, kind, f"c:homework:{h.id}")
     await child.click(f"c:submit:{h.id}")
     await upload(child, kind)
     preview = cast(AsyncMock, getattr(child.message, "answer_" + kind)).await_args
@@ -80,8 +87,8 @@ async def test_native_media_survives_homework_submission_and_family_delivery(
         )
         assert file and file.kind == kind
     await teacher.click(f"c:files:{h.id}:{submission.id}")
-    cast(AsyncMock, getattr(teacher.message, "answer_" + kind)).assert_awaited_once_with(
-        kind + "-file-id"
+    assert_delivery(
+        cast(AsyncMock, getattr(teacher.message, "answer_" + kind)), kind, f"c:homework:{h.id}"
     )
 
 
@@ -107,8 +114,8 @@ async def test_native_media_can_be_subject_material(
         )
         assert file and file.kind == kind
     await child.click(f"c:materialfiles:{item.id}")
-    cast(AsyncMock, getattr(child.message, "answer_" + kind)).assert_awaited_once_with(
-        kind + "-file-id"
+    assert_delivery(
+        cast(AsyncMock, getattr(child.message, "answer_" + kind)), kind, f"c:material:{item.id}"
     )
 
 

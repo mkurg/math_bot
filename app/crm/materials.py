@@ -104,6 +104,8 @@ async def list_page(
         for key, title in kinds.items()
         if key != "all" and key != kind and key in counts
     ]
+    if lesson_id and kind == "all" and len(counts) < 2 and not search:
+        filters = []
     if counts and (kind != "all" or search):
         filters.append(ui.button("Все материалы", f"c:materials:{subject_id}:0:all:{lesson_id}"))
     rows.extend([filters[i : i + 2] for i in range(0, len(filters), 2)])
@@ -132,10 +134,11 @@ async def list_page(
             ]
             if actor.role == "admin" and not courses:
                 rows.append([ui.button("Добавить материал", f"c:newmaterial:{subject_id}")])
-    text = f"<b>Материалы · {escape(subject.name)}</b>\n"
-    text += kinds[kind] + (" · материалы выбранного урока" if lesson_id else "")
-    if attached:
-        text += "\n📎 К материалу прикреплён файл."
+    text = f"<b>Материалы · {escape(subject.name)}</b>"
+    if lesson_id and lesson:
+        text = f"<b>Материалы урока · {escape(subject.name)} · {lesson.scheduled_date:%d.%m}</b>"
+    if kind != "all":
+        text += "\n" + kinds[kind]
     if not records:
         text += "\nВ этом разделе материалов пока нет."
     if search:
@@ -155,12 +158,15 @@ async def material_page(message: Message, session: AsyncSession, actor: User, id
             .order_by(MaterialAttachment.id)
         )
     ).all()
-    text = f"<b>{escape(item.title)}</b>\n\n" + ui.escaped_text(item.description)
+    text = f"<b>{escape(item.title)}</b>"
+    if item.description.strip():
+        text += "\n\n" + ui.escaped_text(item.description)
     if item.material_date:
-        text += f"\nДата материала: {item.material_date:%d.%m.%Y}"
-    text += "\nДоступ: " + (
-        "только преподавателю" if item.visibility == "teacher" else "ученику и родителям"
-    )
+        text += f"\n{item.material_date:%d.%m.%Y}"
+    if actor.role in {"admin", "teacher"}:
+        text += "\nДоступ: " + (
+            "только преподавателю" if item.visibility == "teacher" else "ученику и родителям"
+        )
     if files:
         text += "\n\nФайлы:\n" + "\n".join(escape(f.filename or f.kind) for f in files)
     rows = (
@@ -215,9 +221,13 @@ async def files_page(message: Message, session: AsyncSession, actor: User, ident
             .order_by(MaterialAttachment.id)
         )
     ).all()
-    for file in files:
-        await media.send(message, file.kind, file.file_id)
-    await message.answer(
-        "Материалы отправлены." if files else "Прикреплённых файлов нет.",
-        reply_markup=ui.keyboard([], f"c:material:{ident}"),
-    )
+    markup = ui.keyboard([[ui.button("К материалу", f"c:material:{ident}")]], None)
+    if not files:
+        await message.answer("Прикреплённых файлов нет.", reply_markup=markup)
+    for index, file in enumerate(files):
+        await media.send(
+            message,
+            file.kind,
+            file.file_id,
+            **({"reply_markup": markup} if index == len(files) - 1 else {}),
+        )

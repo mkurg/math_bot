@@ -132,7 +132,8 @@ async def test_quick_confirmation_changes_certainty_in_place(
     await admin.click(f"c:confirmtime:{ids[0]}")
     card = cast(AsyncMock, admin.message.answer).await_args
     assert card is not None
-    assert "Время занятия подтверждено." in card.args[0]
+    assert "Расписание предварительное." not in card.args[0]
+    assert f"c:confirmtime:{ids[0]}" not in callbacks(card.kwargs["reply_markup"])
     assert f"c:lessonmore:{ids[0]}" in callbacks(card.kwargs["reply_markup"])
     await admin.click(f"c:lessonmore:{ids[0]}")
     details = cast(AsyncMock, admin.message.answer).await_args
@@ -377,3 +378,62 @@ async def test_missed_lesson_keeps_history_and_can_get_a_separate_makeup(
     replacement_card = cast(AsyncMock, parent.message.answer).await_args
     assert replacement_card and "Взамен урока от 11.12.2026" in replacement_card.args[0]
     assert f"c:lesson:{original.id}" in callbacks(replacement_card.kwargs["reply_markup"])
+
+
+@pytest.mark.asyncio
+async def test_planned_holiday_preserves_fixed_deadline_and_rolls_forward_next_lesson(
+    db_sessions: Any, modules: Any, monkeypatch: Any
+) -> None:
+    start = datetime(2026, 12, 23, 8, tzinfo=UTC)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Self:
+            return cls.fromtimestamp(start.timestamp(), tz)
+
+    monkeypatch.setattr(crm, "datetime", FrozenDateTime)
+    f = await seed_family(db_sessions, modules)
+    owner, parent = Driver(f), Driver(f, "500")
+    course = f["course"]
+    christmas = date(2026, 12, 25)
+    async with db_sessions() as session, session.begin():
+        lesson = await crm.create_lesson(session, owner.user, course.id, christmas, time(9))
+        later = await crm.create_lesson(session, owner.user, course.id, christmas, time(11))
+        fixed = await crm.create_homework(
+            session,
+            owner.user,
+            course.subject_id,
+            "Fixed deadline",
+            "",
+            None,
+            course_id=course.id,
+            due_choice=f"lesson:{lesson.id}",
+        )
+        rolling = await crm.create_homework(
+            session,
+            owner.user,
+            course.subject_id,
+            "Next lesson",
+            "",
+            None,
+            course_id=course.id,
+            due_choice=f"lesson:{lesson.id}",
+        )
+        rolling.due_kind = "next_lesson"
+        with pytest.raises(ValueError, match="ещё не начался"):
+            await crm.report_lesson(session, owner.user, lesson.id, "missed")
+        with pytest.raises(crm.AccessDenied):
+            await crm.cancel_lessons(session, parent.user, [lesson.id], "holiday")
+        await crm.cancel_lessons(session, owner.user, [lesson.id], "holiday")
+    async with db_sessions() as session, session.begin():
+        cancelled = await session.get(Lesson, lesson.id)
+        assert cancelled and cancelled.status == "cancelled"
+        assert cancelled.cancellation_reason == "holiday"
+        assert due_prompt(cancelled, datetime(2026, 12, 25, 8, tzinfo=UTC)) is None
+        saved_fixed = await session.get(Homework, fixed.id)
+        saved_rolling = await session.get(Homework, rolling.id)
+        assert saved_fixed and saved_rolling
+        assert (await crm.homework_deadline(session, saved_fixed))[1].id == lesson.id
+        assert (await crm.homework_deadline(session, saved_rolling))[1].id == later.id
+        await crm.restore_lesson(session, owner.user, lesson.id)
+        assert cancelled.status == "planned" and cancelled.cancellation_reason is None

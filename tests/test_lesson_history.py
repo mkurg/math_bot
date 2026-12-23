@@ -77,7 +77,7 @@ async def test_old_lesson_has_history_and_dynamic_links_to_due_homework(
     child = Driver(f, "100")
     await child.click(f"c:lesson:{f['past'].id}")
     card = cast(AsyncMock, child.message.answer).await_args
-    assert card is not None and "История · прошедшее занятие" in card.args[0]
+    assert card is not None and "✓ Урок состоялся" in card.args[0]
     assert f"c:upcominglesson:{f['past'].id}" in links(card)
     shortcut = f"c:upcominghw:{f['past'].id}"
     assert shortcut in links(card)
@@ -163,8 +163,10 @@ async def test_teacher_opens_full_subject_history_and_returns_from_old_task_file
     assert page_two in links(homework)
     files_link = next(link for link in links(homework) if link.startswith(f"c:files:{older.id}:"))
     await owner.click(files_link)
-    cast(AsyncMock, owner.message.answer_document).assert_awaited_once_with("lesson-pdf")
-    assert task.callback_data in links(cast(AsyncMock, owner.message.answer).await_args)
+    sent = cast(AsyncMock, owner.message.answer_document)
+    sent.assert_awaited_once()
+    assert sent.await_args.args == ("lesson-pdf",)
+    assert task.callback_data in links(sent.await_args)
 
 
 @pytest.mark.asyncio

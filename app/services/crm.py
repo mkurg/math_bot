@@ -60,6 +60,9 @@ MISSED_REASONS = {
 }
 
 
+CANCELLATION_REASONS = {"holiday": "Выходной", "other": "Другая причина"}
+
+
 class AccessDenied(ValueError):
     pass
 
@@ -421,6 +424,15 @@ def lesson_start_at(lesson: Lesson) -> datetime | None:
     ).astimezone(UTC)
 
 
+def lesson_has_started(lesson: Lesson, now: datetime | None = None) -> bool:
+    now = now or datetime.now(UTC)
+    today = local_today(lesson.timezone, now)
+    if lesson.scheduled_date != today:
+        return lesson.scheduled_date < today
+    start = lesson_start_at(lesson)
+    return start is None or start <= now
+
+
 def lesson_is_history(lesson: Lesson, now: datetime | None = None) -> bool:
     now = now or datetime.now(UTC)
     today = local_today(lesson.timezone, now)
@@ -714,6 +726,10 @@ async def report_lesson(
     ensure_current_lesson(lesson)
     if status not in {"completed", "cancelled", "missed", "unknown"}:
         raise ValueError("Неизвестный статус занятия.")
+    if status == "missed" and not lesson_has_started(lesson):
+        raise ValueError("Урок ещё не начался. Если урока не будет, отмените его заранее.")
+    if lesson.cancellation_reason and status != "cancelled":
+        raise ValueError("Сначала верните отменённый урок в расписание.")
     if missed_reason is not None:
         require_staff(actor)
         if status != "missed" or missed_reason not in MISSED_REASONS:
@@ -777,6 +793,61 @@ def ensure_current_lesson(lesson: Lesson) -> None:
         raise ValueError("Это старая запись. Откройте актуальное расписание этого урока.")
 
 
+async def cancel_lessons(
+    session: AsyncSession,
+    actor: User,
+    lesson_ids: list[int],
+    reason: str,
+    *,
+    expected_days: dict[int, date] | None = None,
+) -> list[Lesson]:
+    require_staff(actor)
+    if reason not in CANCELLATION_REASONS or not lesson_ids:
+        raise ValueError("Выберите занятия и причину отмены.")
+    # Lock in a stable order so overlapping selections can be retried safely.
+    lessons = [
+        await require_lesson(session, actor, ident, lock=True) for ident in sorted(set(lesson_ids))
+    ]
+    for lesson in lessons:
+        ensure_current_lesson(lesson)
+        if expected_days is not None and lesson.scheduled_date != expected_days[lesson.id]:
+            raise ValueError("Дата занятия изменилась. Обновите список.")
+        if lesson.cancellation_reason == reason and lesson.status == "cancelled":
+            continue
+        if lesson.status == "completed" or lesson_has_started(lesson):
+            raise ValueError("Одно из занятий уже началось. Обновите список.")
+        lesson.status = "cancelled"
+        lesson.missed_reason = None
+        lesson.cancellation_reason = reason
+        view = await lesson_view(session, actor, lesson.id)
+        label = CANCELLATION_REASONS[reason]
+        session.add(
+            LessonReport(lesson_id=lesson.id, actor_id=actor.id, status="cancelled", note=label)
+        )
+        await event(
+            session,
+            actor,
+            "lesson",
+            lesson.id,
+            f"Отменено заранее · {label}",
+            view.student.student_id,
+        )
+        # A rolling homework deadline can now resolve to the next occurrence.
+    for lesson in lessons:
+        course = await session.get(Course, lesson.course_id)
+        assert course is not None
+        subject = await session.get(StudentSubject, course.subject_id)
+        assert subject is not None
+        await materialize_lessons(
+            session,
+            [subject.student_id],
+            lesson.scheduled_date,
+            lesson.scheduled_date + timedelta(days=56),
+            course_ids=[lesson.course_id],
+        )
+    return lessons
+
+
 async def restore_lesson(session: AsyncSession, actor: User, lesson_id: int) -> None:
     require_staff(actor)
     lesson = await require_lesson(session, actor, lesson_id, lock=True)
@@ -789,6 +860,8 @@ async def restore_lesson(session: AsyncSession, actor: User, lesson_id: int) -> 
     if lesson.status != "cancelled":
         raise ValueError("Восстановить можно отменённое занятие.")
     lesson.status = "planned"
+    lesson.cancellation_reason = None
+    lesson.missed_reason = None
     await event(
         session, actor, "lesson", lesson.id, "Отмена исправлена: занятие возвращено в расписание."
     )
@@ -813,6 +886,8 @@ async def move_lesson(
     if (lesson.scheduled_date, lesson.local_start) != (day, clock):
         lesson.start_prompt_at = lesson.followup_prompt_at = None
     lesson.scheduled_date, lesson.local_start, lesson.status = day, clock, "planned"
+    lesson.cancellation_reason = None
+    lesson.missed_reason = None
     await session.execute(
         update(Homework)
         .where(
@@ -1191,6 +1266,7 @@ async def homework_deadline(
         .where(
             Course.subject_id == homework.subject_id,
             Lesson.status != "cancelled",
+            Lesson.is_superseded.is_(False),
             Lesson.scheduled_date >= threshold.date(),
         )
     )

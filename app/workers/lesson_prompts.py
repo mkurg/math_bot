@@ -95,7 +95,7 @@ async def _send_prompt(
         rows = []
         if lesson.status != "completed":
             rows.append([button("Состоялся", f"c:report:{lesson.id}:completed")])
-        rows.extend(lesson_action_buttons(lesson))
+        rows.extend(lesson_action_buttons(lesson, now))
         if homework:
             rows.append([button("Выданные задания", f"c:issuedhwlist:{lesson.id}:0")])
         else:

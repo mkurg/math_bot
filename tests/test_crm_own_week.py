@@ -141,7 +141,7 @@ async def test_week_homework_counts_only_due_tasks_once(
     await owner.click("d:ownweek:0:0")
     week = cast(Any, owner.message.bot).edit_message_text.await_args
     row = next(r for r in re.findall(r"<tr>.*?</tr>", payload(week)) if "Ср 11.11 14:00" in r)
-    assert "Есть · 2" in row and "<td><b>1 из 2</b></td>" in row
+    assert "<td><b>1 из 2 принято</b></td>" in row
     await owner.click(f"d:ownlesson:{target.id}:0:0")
     card = cast(Any, owner.message.bot).edit_message_text.await_args
     assert links(card)[-1] == "d:ownweek:0:0"
