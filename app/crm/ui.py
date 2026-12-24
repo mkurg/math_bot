@@ -86,6 +86,7 @@ HW_MARKS = {
     "submitted": ("Да", "Нет"),
     "revision": ("Да", "На доработке"),
     "checked": ("Да", "Да"),
+    "partial": ("Да", "Частично принято"),
     "cancelled": ("—", "—"),
 }
 NOTE_STATUSES = {
@@ -1333,7 +1334,7 @@ async def homework_list(
         query = query.order_by(Homework.assigned_on.desc(), Homework.id.desc())
     else:
         query = query.order_by(
-            Homework.status.in_(("checked", "cancelled")),
+            Homework.status.in_(crm.CLOSED_HOMEWORK_STATUSES),
             Homework.due_date.asc().nulls_last(),
             Homework.id.desc(),
         )
@@ -1405,8 +1406,8 @@ async def lesson_homework_page(
     ]
     history = crm.lesson_is_history(view.lesson)
     if actor.role == "student" and not history:
-        tasks = [h for h in tasks if h.status != "checked"]
-    tasks.sort(key=lambda h: (h.status == "checked", -h.id))
+        tasks = [h for h in tasks if h.status not in crm.ACCEPTED_HOMEWORK_STATUSES]
+    tasks.sort(key=lambda h: (h.status in crm.ACCEPTED_HOMEWORK_STATUSES, -h.id))
     offset = page_offset(page)
     selected = tasks[offset : offset + PAGE_SIZE]
     context = HomeworkContext(page=page, lesson_id=lesson_id)
@@ -1503,7 +1504,7 @@ async def homework_page(
         due, _ = await crm.homework_deadline(session, h)
         section = (
             "archive"
-            if h.status in {"checked", "cancelled"}
+            if h.status in crm.CLOSED_HOMEWORK_STATUSES
             else "submitted"
             if h.status == "submitted"
             else "debts"
@@ -1525,7 +1526,7 @@ async def homework_page(
     else:
         text += "\n" + escape(due_label)
     text += "\nПринятие: " + journal.acceptance_label(h)
-    if h.status == "checked" and (h.accepted_by_id or h.accepted_at):
+    if h.status in crm.ACCEPTED_HOMEWORK_STATUSES and (h.accepted_by_id or h.accepted_at):
         reviewer = await session.get(User, h.accepted_by_id) if h.accepted_by_id else None
         if reviewer:
             text += " · " + escape(reviewer.display_name)
@@ -1580,14 +1581,16 @@ async def homework_page(
     ).all()
     rows = []
     if can_manage:
-        if h.status not in {"checked", "cancelled"}:
-            rows += [
-                [button("Принять", f"j:accept:{h.id}:{h.review_version}")],
-                [button("Нужна доработка", f"j:revise:{h.id}:{h.review_version}")],
-            ]
-        elif h.status == "checked":
-            rows.append([button("Отменить принятие", f"j:reopen:{h.id}:{h.review_version}")])
-        elif h.status == "cancelled":
+        if h.status != "cancelled":
+            if h.status != "checked":
+                rows.append([button("Принять", f"j:accept:{h.id}:{h.review_version}")])
+            if h.status != "partial":
+                rows.append([button("Принять частично", f"j:partial:{h.id}:{h.review_version}")])
+            if h.status in crm.ACCEPTED_HOMEWORK_STATUSES:
+                rows.append([button("Отменить принятие", f"j:reopen:{h.id}:{h.review_version}")])
+            else:
+                rows.append([button("Нужна доработка", f"j:revise:{h.id}:{h.review_version}")])
+        else:
             rows.append([button("Вернуть задание", f"j:reopen:{h.id}:{h.review_version}")])
         if h.kind == "assessment" and h.status != "cancelled":
             rows += [
@@ -1609,7 +1612,7 @@ async def homework_page(
                 )
             ]
         )
-    if actor.role == "student" and h.status not in {"checked", "cancelled"}:
+    if actor.role == "student" and h.status not in crm.CLOSED_HOMEWORK_STATUSES:
         rows.append(
             [
                 button(

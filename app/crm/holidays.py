@@ -48,7 +48,7 @@ async def fixed_deadlines(session: AsyncSession, lessons: list[Lesson]) -> list[
             await session.scalars(
                 select(Homework)
                 .where(
-                    Homework.status.not_in(("checked", "cancelled")),
+                    Homework.status.not_in(crm.CLOSED_HOMEWORK_STATUSES),
                     or_(
                         (Homework.due_kind == "lesson")
                         & Homework.due_lesson_id.in_([lesson.id for lesson in lessons]),

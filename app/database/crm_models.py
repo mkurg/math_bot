@@ -269,7 +269,7 @@ class Homework(TimestampMixin, Base):
         CheckConstraint("assessment_mode IN ('home', 'lesson')", name="assessment_mode"),
         CheckConstraint("grade IS NULL OR grade BETWEEN 2 AND 5", name="homework_grade"),
         CheckConstraint(
-            "status IN ('assigned', 'submitted', 'revision', 'checked', 'cancelled')",
+            "status IN ('assigned', 'submitted', 'revision', 'checked', 'partial', 'cancelled')",
             name="homework_status",
         ),
         CheckConstraint(
@@ -294,7 +294,10 @@ class HomeworkSubmission(TimestampMixin, Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
-        CheckConstraint("status IN ('pending', 'accepted', 'revision')", name="submission_status"),
+        CheckConstraint(
+            "status IN ('pending', 'accepted', 'partial', 'revision')",
+            name="submission_status",
+        ),
     )
 
 
@@ -388,7 +391,7 @@ class HomeworkReview(TimestampMixin, Base):
     __table_args__ = (
         UniqueConstraint("homework_id", "version"),
         CheckConstraint(
-            "decision IN ('accepted', 'revision', 'reopened', 'cancelled', 'graded')",
+            "decision IN ('accepted', 'partial', 'revision', 'reopened', 'cancelled', 'graded')",
             name="review_decision",
         ),
         CheckConstraint("grade IS NULL OR grade BETWEEN 2 AND 5", name="review_grade"),

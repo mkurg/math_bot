@@ -359,7 +359,11 @@ def task_counts(tasks: list[DatedTask], today: date) -> str:
     if not tasks:
         return ""
     accepted = sum(t.homework.status == "checked" for t in tasks)
+    partial = sum(t.homework.status == "partial" for t in tasks)
     labels = [f"{accepted} из {len(tasks)} принято"]
+    if partial:
+        labels[0] += " полностью"
+        labels.append(f"частично принято: {partial}")
     for status, label in (
         ("На проверке", "на проверке"),
         ("Срок прошёл · ещё не принято", "срок прошёл"),
@@ -610,7 +614,7 @@ async def revision_page(
         .join(StudentSubject, StudentSubject.id == Homework.subject_id)
         .where(
             StudentSubject.student_id == student_id,
-            Homework.status.not_in(("checked", "cancelled")),
+            Homework.status.not_in(crm.CLOSED_HOMEWORK_STATUSES),
         )
     )
     if course_id:
@@ -807,12 +811,12 @@ async def navigate(
         course = await journal.course_for_read(session, actor, ident)
         ss = await crm.require_subject(session, actor, course.subject_id, read_only=True)
         await revision_page(message, session, actor, ss.student_id, int(rest[1]), course_id=ident)
-    elif action in {"accept", "reopen"}:
+    elif action in {"accept", "partial", "reopen"}:
         await journal.review_assignment(
             session,
             actor,
             ident,
-            "accepted" if action == "accept" else "reopened",
+            {"accept": "accepted", "partial": "partial", "reopen": "reopened"}[action],
             expected_version=int(rest[1]),
         )
         await ui.homework_page(message, session, actor, ident)

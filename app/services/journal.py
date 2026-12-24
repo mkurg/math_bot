@@ -22,6 +22,7 @@ from app.services import crm
 
 DECISIONS = {
     "accepted": "Работа принята.",
+    "partial": "Работа принята частично.",
     "revision": "Работа возвращена на доработку.",
     "reopened": "Задание снова открыто.",
     "cancelled": "Задание снято учителем.",
@@ -35,6 +36,7 @@ def acceptance_label(h: Homework) -> str:
         "submitted": "Ещё не принято · работа в боте",
         "revision": "Нужна доработка",
         "checked": "Принято",
+        "partial": "Частично принято",
         "cancelled": "Снято учителем",
     }[h.status]
 
@@ -66,14 +68,18 @@ async def review_assignment(
         raise ValueError("Напишите, что нужно исправить.")
     if decision == "cancelled" and not (feedback or "").strip():
         raise ValueError("Укажите причину снятия задания.")
-    if decision == "reopened" and h.status not in {"checked", "cancelled"}:
+    if decision == "reopened" and h.status not in crm.CLOSED_HOMEWORK_STATUSES:
         raise ValueError("Это задание ещё не принято.")
     if grade is not None and (h.kind != "assessment" or grade not in {2, 3, 4, 5}):
         raise ValueError("Для проверочной выберите оценку от 2 до 5.")
     if len(feedback or "") > 12000 or len(points or "") > 64:
         raise ValueError("Сократите комментарий или запись баллов.")
-    if decision == "accepted" and h.status == "checked":
+    acceptance_status = {"accepted": "checked", "partial": "partial"}.get(decision)
+    if acceptance_status == h.status:
         return h
+    # An earlier instruction to revise is kept in review history.
+    if decision == "partial" and h.status == "revision" and feedback is None:
+        feedback = ""
     if feedback is not None:
         h.feedback = feedback.strip()
     if decision == "graded":
@@ -85,8 +91,8 @@ async def review_assignment(
         h.grade = grade
     if points is not None:
         h.points = points.strip()
-    if decision == "accepted":
-        h.status, h.accepted_by_id, h.accepted_at = "checked", actor.id, utcnow()
+    if acceptance_status is not None:
+        h.status, h.accepted_by_id, h.accepted_at = acceptance_status, actor.id, utcnow()
     elif decision in {"revision", "reopened", "cancelled"}:
         h.status = {"revision": "revision", "reopened": "assigned", "cancelled": "cancelled"}[
             decision
@@ -110,8 +116,8 @@ async def review_assignment(
         .order_by(HomeworkSubmission.id.desc())
         .limit(1)
     )
-    if latest and decision in {"accepted", "revision"}:
-        latest.status = "accepted" if decision == "accepted" else "revision"
+    if latest and decision in {"accepted", "partial", "revision"}:
+        latest.status = decision
         latest.reviewed_by_id, latest.reviewed_at = actor.id, utcnow()
         if feedback is not None:
             latest.feedback = h.feedback

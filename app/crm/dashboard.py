@@ -104,14 +104,19 @@ async def homework_labels(
         if not tasks:
             result[ident] = ("Нет", "—")
             continue
-        submitted = sum(h.status == "checked" for h in tasks)
+        accepted = sum(h.status == "checked" for h in tasks)
+        partial = sum(h.status == "partial" for h in tasks)
         label = (
             "Да"
-            if submitted == len(tasks)
+            if accepted == len(tasks)
             else "Нет"
-            if not submitted
-            else f"{submitted} из {len(tasks)}"
+            if not accepted
+            else f"{accepted} из {len(tasks)}"
         )
+        if partial == 1 and len(tasks) == 1:
+            label = "Частично принято"
+        elif partial:
+            label = f"{accepted} из {len(tasks)} принято полностью · частично: {partial}"
         if any(h.status == "revision" for h in tasks):
             label += " · доработка"
         result[ident] = ("Есть" if len(tasks) == 1 else f"Есть · {len(tasks)}", label)
@@ -124,6 +129,8 @@ def weekly_homework(label: tuple[str, str]) -> str:
         return "—"
     if accepted == "Да":
         return "Принято"
+    if accepted == "Частично принято" or "частично:" in accepted:
+        return accepted
     if " из " in accepted:
         return (
             accepted.replace(" · доработка", " принято · доработка")
@@ -667,7 +674,7 @@ async def homework_page(
         if actor.role == "student"
         else ("assigned", "revision", "submitted"),
         "submitted": ("submitted",),
-        "archive": ("checked", "cancelled"),
+        "archive": crm.CLOSED_HOMEWORK_STATUSES,
     }
     if status not in statuses or sort not in {"nearest", "new"}:
         raise ValueError("Раздел домашки недоступен.")
@@ -763,7 +770,7 @@ async def homework_page(
             rows.append([ui.button(short(prefix + " · " + h.title, 65), f"c:homework:{h.id}")])
             if actor.role == "student":
                 actions = [ui.button("Материалы", f"c:files:{h.id}:0")]
-                if h.status not in {"checked", "cancelled"}:
+                if h.status not in crm.CLOSED_HOMEWORK_STATUSES:
                     actions.append(ui.button("Сдать работу", f"c:submit:{h.id}"))
                 rows.append(actions)
         if cells:

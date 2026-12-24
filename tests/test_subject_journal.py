@@ -21,6 +21,7 @@ from app.database.crm_models import (
 from app.services import crm, journal, materials
 from app.services.journal_import import JournalBundle, import_bundle
 from tests.test_crm import modules as modules
+from tests.test_crm_dashboard import links, payload
 from tests.test_crm_forms import Driver
 from tests.test_crm_teachers import teacher_family
 
@@ -398,3 +399,88 @@ async def test_parent_progress_uses_deadline_month_and_keeps_completed_lessons(
     assert "Тема пока не записана" not in text and "Проверочные" not in text
     await parent.click(f"j:summary:{course.id}:-1")
     assert "Cross-month homework" not in last_text(parent)
+
+
+@pytest.mark.asyncio
+async def test_partial_acceptance_without_upload_closes_work_and_updates_family_views(
+    db_sessions: Any, modules: Any, monkeypatch: Any
+) -> None:
+    f = await teacher_family(db_sessions, modules)
+    monkeypatch.setattr(crm, "local_today", lambda *args: date(2026, 11, 30))
+    teacher, student, parent = Driver(f, "771"), Driver(f, "100"), Driver(f, "500")
+    homework = f["own_hw"]
+    async with db_sessions() as session, session.begin():
+        await crm.set_homework_deadline(session, teacher.user, homework.id, "2026-11-12")
+        await journal.review_assignment(
+            session,
+            teacher.user,
+            homework.id,
+            "revision",
+            expected_version=0,
+            feedback="Переделай второй пункт.",
+        )
+
+    await parent.click(f"j:partial:{homework.id}:1")
+    async with db_sessions() as session:
+        assert (await session.get(Homework, homework.id)).status == "revision"
+    await teacher.click(f"c:homework:{homework.id}")
+    assert f"j:partial:{homework.id}:1" in links(cast(AsyncMock, teacher.message.answer).await_args)
+    await teacher.click(f"j:partial:{homework.id}:1")
+
+    await student.click(f"c:homework:{homework.id}")
+    card = cast(AsyncMock, student.message.answer).await_args
+    assert "Частично принято" in last_text(student)
+    assert "Переделай второй пункт" not in last_text(student)
+    assert not any(link.startswith("c:submit:") for link in links(card))
+    for section in ("active", "debts", "submitted", "archive"):
+        await student.click(f"d:hw:0:{section}:0:0:nearest")
+        page = payload(cast(Any, student.message.bot).edit_message_text.await_args)
+        assert (homework.title in page) == (section == "archive")
+    await parent.click(f"j:summary:{f['primary'].id}:0")
+    assert "0 из 1 принято полностью · частично принято: 1" in last_text(parent)
+    await parent.click(f"j:revisioncourse:{f['primary'].id}:0")
+    assert homework.title not in last_text(parent)
+
+    async with db_sessions() as session, session.begin():
+        stored = await session.get(Homework, homework.id)
+        assert stored.status == "partial" and stored.accepted_by_id == teacher.user.id
+        assert stored.accepted_at
+        with pytest.raises(ValueError, match="уже закрыто"):
+            await crm.submit_homework(session, student.user, homework.id, "Late upload")
+        reviews = (
+            await session.scalars(
+                select(HomeworkReview)
+                .where(HomeworkReview.homework_id == homework.id)
+                .order_by(HomeworkReview.version)
+            )
+        ).all()
+        assert [r.decision for r in reviews] == ["revision", "partial"]
+        assert reviews[0].feedback == "Переделай второй пункт."
+
+    await teacher.click(f"j:reopen:{homework.id}:2")
+    async with db_sessions() as session:
+        stored = await session.get(Homework, homework.id)
+        assert stored.status == "assigned" and stored.accepted_at is None
+
+
+@pytest.mark.asyncio
+async def test_teacher_can_partially_accept_a_submitted_version_with_feedback(
+    db_sessions: Any, modules: Any
+) -> None:
+    f = await teacher_family(db_sessions, modules)
+    teacher, student = Driver(f, "771"), Driver(f, "100")
+    homework = f["own_hw"]
+    async with db_sessions() as session, session.begin():
+        submission = await crm.submit_homework(session, student.user, homework.id, "My work")
+    await teacher.click(f"c:review:{homework.id}:{submission.id}")
+    await teacher.fill({"verdict": "partial", "feedback": "Засчитан первый пункт."})
+    await teacher.save()
+    async with db_sessions() as session:
+        stored = await session.get(Homework, homework.id)
+        attempt = await session.get(HomeworkSubmission, submission.id)
+        assert stored.status == attempt.status == "partial"
+        assert stored.feedback == attempt.feedback == "Засчитан первый пункт."
+    await teacher.click(f"j:accept:{homework.id}:2")
+    async with db_sessions() as session:
+        assert (await session.get(Homework, homework.id)).status == "checked"
+        assert (await session.get(HomeworkSubmission, submission.id)).status == "accepted"

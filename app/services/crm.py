@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import ColumnElement, func, or_, select, update
@@ -61,6 +61,10 @@ MISSED_REASONS = {
 
 
 CANCELLATION_REASONS = {"holiday": "Выходной", "other": "Другая причина"}
+
+
+ACCEPTED_HOMEWORK_STATUSES = frozenset({"checked", "partial"})
+CLOSED_HOMEWORK_STATUSES = ACCEPTED_HOMEWORK_STATUSES | {"cancelled"}
 
 
 class AccessDenied(ValueError):
@@ -1321,7 +1325,7 @@ async def submit_homework(
     subject = await require_subject(session, actor, homework.subject_id)
     if actor.role != "student" or actor.id != subject.student_id:
         raise AccessDenied("Сдать работу может сам ученик.")
-    if homework.status in {"checked", "cancelled"}:
+    if homework.status in CLOSED_HOMEWORK_STATUSES:
         raise ValueError("Это задание уже закрыто.")
     if not text.strip() and not attachments:
         raise ValueError("Добавьте текст, фото или файл с выполненной работой.")
@@ -1359,7 +1363,7 @@ async def mark_homework_submitted(
     homework = await require_homework(session, actor, homework_id, lock=True)
     if homework.status == "cancelled":
         raise ValueError("Задание отменено.")
-    if homework.status in {"submitted", "checked"}:
+    if homework.status == "submitted" or homework.status in ACCEPTED_HOMEWORK_STATUSES:
         return
     latest = await _latest_homework_submission(session, homework.id)
     if (latest.id if latest else None) != previous_submission_id:
@@ -1379,8 +1383,10 @@ async def review_homework(
     actor: User,
     homework_id: int,
     submission_id: int | None,
-    accepted: bool,
+    accepted: bool | Literal["partial"],
     feedback: str | None,
+    *,
+    expected_version: int | None = None,
 ) -> None:
     require_staff(actor)
     homework = await require_homework(session, actor, homework_id, lock=True)
@@ -1395,8 +1401,8 @@ async def review_homework(
         session,
         actor,
         homework_id,
-        "accepted" if accepted else "revision",
-        expected_version=homework.review_version,
+        "partial" if accepted == "partial" else "accepted" if accepted else "revision",
+        expected_version=expected_version,
         feedback=feedback,
     )
 

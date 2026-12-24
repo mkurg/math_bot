@@ -376,8 +376,9 @@ async def save_form(app: Application, user: User, data: dict[str, Any]) -> tuple
                 user,
                 p["homework_id"],
                 p["submission_id"],
-                v["verdict"] == "accept",
+                "partial" if v["verdict"] == "partial" else v["verdict"] == "accept",
                 v["feedback"],
+                expected_version=p.get("review_version"),
             )
             return "homework", p["homework_id"]
         if kind == "hwtext":
@@ -841,6 +842,8 @@ async def navigation_form(
         h = await crm.require_homework(session, user, ident)
         if user.role != "student":
             raise crm.AccessDenied("Работу сдаёт сам ученик.")
+        if h.status in crm.CLOSED_HOMEWORK_STATUSES:
+            raise ValueError("Это задание уже закрыто.")
         await begin_form(
             message,
             state,
@@ -1277,13 +1280,17 @@ async def navigation_form(
             message,
             state,
             "review",
-            {"homework_id": h.id, "submission_id": sub.id},
+            {"homework_id": h.id, "submission_id": sub.id, "review_version": h.review_version},
             [
                 field(
                     "verdict",
                     "Результат проверки",
                     "choice",
-                    options=[("accept", "Принять"), ("revision", "Вернуть на доработку")],
+                    options=[
+                        ("accept", "Принять"),
+                        ("partial", "Принять частично"),
+                        ("revision", "Вернуть на доработку"),
+                    ],
                 ),
                 field("feedback", "Комментарий ученику"),
             ],

@@ -52,7 +52,7 @@ async def page(
         due, _ = deadlines[h.id]
         target = (
             "archive"
-            if h.status in {"checked", "cancelled"}
+            if h.status in crm.CLOSED_HOMEWORK_STATUSES
             else "submitted"
             if h.status == "submitted"
             else "debts"
