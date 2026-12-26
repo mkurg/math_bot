@@ -420,6 +420,7 @@ async def test_planned_holiday_preserves_fixed_deadline_and_rolls_forward_next_l
             due_choice=f"lesson:{lesson.id}",
         )
         rolling.due_kind = "next_lesson"
+        rolling.created_at = start
         with pytest.raises(ValueError, match="ещё не начался"):
             await crm.report_lesson(session, owner.user, lesson.id, "missed")
         with pytest.raises(crm.AccessDenied):
