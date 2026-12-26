@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
@@ -484,3 +484,86 @@ async def test_teacher_can_partially_accept_a_submitted_version_with_feedback(
     async with db_sessions() as session:
         assert (await session.get(Homework, homework.id)).status == "checked"
         assert (await session.get(HomeworkSubmission, submission.id)).status == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_lesson_material_opens_at_start_and_respects_move_and_cancellation(
+    db_sessions: Any, modules: Any, monkeypatch: Any
+) -> None:
+    f = await teacher_family(db_sessions, modules)
+    teacher, course = f["teacher"], f["primary"]
+    child, parent = f["users"]["100"], f["users"]["500"]
+    now = datetime(2026, 12, 28, 7, 59, tzinfo=UTC)
+    monkeypatch.setattr(materials, "utcnow", lambda: now)
+    async with db_sessions() as session, session.begin():
+        lesson = await crm.create_lesson(session, teacher, course.id, date(2026, 12, 28), time(9))
+        slides = await materials.create_material(
+            session,
+            teacher,
+            course.subject_id,
+            "Слайды урока",
+            "Текст",
+            [],
+            course.id,
+            kind="presentation",
+            visibility="lesson_start",
+            lesson_id=lesson.id,
+        )
+        private = await materials.create_material(
+            session,
+            teacher,
+            course.subject_id,
+            "Ключи",
+            "Ответы",
+            [],
+            course.id,
+            kind="presentation",
+            visibility="teacher",
+            lesson_id=lesson.id,
+        )
+        await materials.require_material(session, teacher, slides.id)
+        for reader in (child, parent):
+            with pytest.raises(crm.AccessDenied):
+                await materials.require_material(session, reader, slides.id)
+        now += timedelta(minutes=1)
+        for reader in (child, parent):
+            await materials.require_material(session, reader, slides.id)
+            with pytest.raises(crm.AccessDenied):
+                await materials.require_material(session, reader, private.id)
+        await crm.move_lesson(session, teacher, lesson.id, date(2026, 12, 29), time(10))
+        with pytest.raises(crm.AccessDenied):
+            await materials.require_material(session, parent, slides.id)
+        now = datetime(2026, 12, 29, 9, tzinfo=UTC)
+        query = await materials.current_query(
+            session, child, course.subject_id, lesson_id=lesson.id
+        )
+        assert [item.id for item in (await session.scalars(query)).all()] == [slides.id]
+        lesson.status = "cancelled"
+        with pytest.raises(crm.AccessDenied):
+            await materials.require_material(session, child, slides.id)
+
+
+@pytest.mark.asyncio
+async def test_advance_upload_selects_lesson_start_by_default(
+    db_sessions: Any, modules: Any, monkeypatch: Any
+) -> None:
+    f = await teacher_family(db_sessions, modules)
+    teacher, course = Driver(f, "771"), f["primary"]
+    monkeypatch.setattr(crm, "lesson_has_started", lambda _: False)
+    async with db_sessions() as session, session.begin():
+        lesson = await crm.create_lesson(
+            session, teacher.user, course.id, date(2026, 12, 28), time(9)
+        )
+    await teacher.click(f"j:lessonmaterial:{lesson.id}")
+    await teacher.text("Презентация к уроку")
+    await teacher.click("c:pick:0")
+    data = await teacher.state.get_data()
+    assert data["fields"][data["index"]]["default"] == "lesson_start"
+    await teacher.click("c:default")
+    await teacher.fill({"day": "__default__", "work": "Картинка на слайде"}, document=True)
+    await teacher.save()
+    async with db_sessions() as session:
+        item = await session.scalar(
+            select(SubjectMaterial).where(SubjectMaterial.lesson_id == lesson.id)
+        )
+        assert item and item.visibility == "lesson_start"

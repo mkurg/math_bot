@@ -3,13 +3,20 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from sqlalchemy import Select, false, func, or_, select
+from sqlalchemy import DateTime, Select, false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.database.base import utcnow
 from app.database.crm_models import Course, Lesson, MaterialAttachment, SubjectMaterial
 from app.database.models import User
 from app.services import crm
 from app.services.attachments import ATTACHMENT_KINDS
+
+VISIBILITY_LABELS = {
+    "family": "ученику и родителям",
+    "teacher": "только преподавателю",
+    "lesson_start": "ученику и родителям с начала урока",
+}
 
 
 async def visible_query(
@@ -20,9 +27,26 @@ async def visible_query(
         SubjectMaterial.subject_id == subject_id, SubjectMaterial.is_active.is_(True)
     )
     if actor.role != "admin":
+        starts_at = func.timezone(
+            Lesson.timezone,
+            Lesson.scheduled_date.op("+")(Lesson.local_start),
+            type_=DateTime(timezone=True),
+        )
+        started = (
+            select(Lesson.id)
+            .where(
+                Lesson.id == SubjectMaterial.lesson_id,
+                Lesson.is_superseded.is_(False),
+                Lesson.status.not_in(("cancelled", "missed")),
+                or_(Lesson.certainty == "confirmed", Lesson.status == "completed"),
+                starts_at <= utcnow(),
+            )
+            .exists()
+        )
         query = query.where(
             or_(
                 SubjectMaterial.visibility == "family",
+                (SubjectMaterial.visibility == "lesson_start") & started,
                 SubjectMaterial.author_id == actor.id if actor.role == "teacher" else false(),
                 SubjectMaterial.course_id.in_(
                     select(Course.id).where(Course.teacher_user_id == actor.id)
@@ -111,15 +135,21 @@ async def create_material(
         course = await crm.require_course(session, actor, course_id)
         if course.subject_id != subject_id or not course.is_active:
             raise crm.AccessDenied("Курс недоступен для этого предмета.")
-    if kind not in {
-        "presentation",
-        "textbook",
-        "reference",
-        "audio",
-        "plan",
-        "other",
-    } or visibility not in {"family", "teacher"}:
+    if (
+        kind
+        not in {
+            "presentation",
+            "textbook",
+            "reference",
+            "audio",
+            "plan",
+            "other",
+        }
+        or visibility not in VISIBILITY_LABELS
+    ):
         raise ValueError("Выберите вид материала и доступ.")
+    if visibility == "lesson_start" and lesson_id is None:
+        raise ValueError("Чтобы открыть материал в начале урока, привяжите его к уроку.")
     if lesson_id is not None:
         lesson = await session.get(Lesson, lesson_id)
         if not lesson or lesson.course_id != course_id or lesson.is_superseded:
@@ -171,6 +201,22 @@ async def create_material(
             )
         )
     await crm.event(session, actor, "material", item.id, "Добавлен материал предмета.")
+    return item
+
+
+async def publish_material(
+    session: AsyncSession, actor: User, ident: int, *, at_lesson_start: bool = False
+) -> SubjectMaterial:
+    item = await require_material(session, actor, ident, manage=True)
+    if at_lesson_start:
+        if item.lesson_id is None:
+            raise ValueError("Чтобы открыть материал в начале урока, привяжите его к уроку.")
+        item.visibility = "lesson_start"
+        event = "Материал откроется ученику и родителям с начала урока."
+    else:
+        item.visibility = "family"
+        event = "Материал открыт ученику и родителям."
+    await crm.event(session, actor, "material", ident, event)
     return item
 
 

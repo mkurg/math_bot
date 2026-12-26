@@ -349,7 +349,10 @@ class SubjectMaterial(TimestampMixin, Base):
     )
 
     __table_args__ = (
-        CheckConstraint("visibility IN ('family', 'teacher')", name="material_visibility"),
+        CheckConstraint(
+            "visibility IN ('family', 'teacher', 'lesson_start')",
+            name="material_visibility",
+        ),
         CheckConstraint(
             "kind IN ('presentation', 'textbook', 'reference', 'audio', 'plan', 'other')",
             name="material_kind",

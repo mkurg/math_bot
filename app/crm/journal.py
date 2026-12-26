@@ -1097,6 +1097,24 @@ async def navigate(
             if previous_material and previous_material.course_id
             else ident,
         )
+        lesson_id = (
+            material_lesson.id
+            if material_lesson
+            else previous_material.lesson_id
+            if previous_material
+            else None
+        )
+        visibility_options = [("family", "Открыть ученику и родителям сразу")]
+        if lesson_id:
+            visibility_options.append(("lesson_start", "Открыть в начале урока"))
+        visibility_options.append(("teacher", "Только преподавателю"))
+        default_visibility = (
+            previous_material.visibility
+            if previous_material
+            else "lesson_start"
+            if material_lesson and not crm.lesson_has_started(material_lesson)
+            else "family"
+        )
         await begin_form(
             message,
             state,
@@ -1104,13 +1122,7 @@ async def navigate(
             {
                 "subject_id": course.subject_id,
                 "course_id": course.id,
-                "lesson_id": (
-                    material_lesson.id
-                    if material_lesson
-                    else previous_material.lesson_id
-                    if previous_material
-                    else None
-                ),
+                "lesson_id": lesson_id,
                 "previous_material_id": previous_material.id if previous_material else None,
             },
             [
@@ -1137,11 +1149,8 @@ async def navigate(
                     "visibility",
                     "Кому доступно?",
                     "choice",
-                    options=[
-                        ("family", "Ученику, родителям и преподавателю"),
-                        ("teacher", "Только преподавателю"),
-                    ],
-                    default=previous_material.visibility if previous_material else "family",
+                    options=visibility_options,
+                    default=default_visibility,
                 ),
                 field(
                     "day",
@@ -1160,10 +1169,10 @@ async def navigate(
             ],
             "Добавить материал",
         )
-    elif action == "publish":
-        item = await materials.require_material(session, actor, ident, manage=True)
-        item.visibility = "family"
-        await crm.event(session, actor, "material", ident, "Материал открыт ученику и родителям.")
+    elif action in {"publish", "schedulepublish"}:
+        await materials.publish_material(
+            session, actor, ident, at_lesson_start=action == "schedulepublish"
+        )
         from app.crm.materials import material_page
 
         await material_page(message, session, actor, ident)

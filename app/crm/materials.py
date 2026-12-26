@@ -86,7 +86,12 @@ async def list_page(
                 (f"{item.material_date:%d.%m.%Y} · " if item.material_date else "")
                 + short(item.title, 48)
                 + (" 📎" if item.id in attached else "")
-                + (" 🔒" if item.visibility == "teacher" else ""),
+                + (" 🔒" if item.visibility == "teacher" else "")
+                + (
+                    " ⏱"
+                    if item.visibility == "lesson_start" and actor.role in {"admin", "teacher"}
+                    else ""
+                ),
                 f"c:material:{item.id}",
             )
         ]
@@ -164,9 +169,7 @@ async def material_page(message: Message, session: AsyncSession, actor: User, id
     if item.material_date:
         text += f"\n{item.material_date:%d.%m.%Y}"
     if actor.role in {"admin", "teacher"}:
-        text += "\nДоступ: " + (
-            "только преподавателю" if item.visibility == "teacher" else "ученику и родителям"
-        )
+        text += "\nДоступ: " + materials.VISIBILITY_LABELS[item.visibility]
     if files:
         text += "\n\nФайлы:\n" + "\n".join(escape(f.filename or f.kind) for f in files)
     rows = (
@@ -206,8 +209,10 @@ async def material_page(message: Message, session: AsyncSession, actor: User, id
     else:
         if item.course_id:
             rows.append([ui.button("Загрузить новую версию", f"j:newversion:{item.id}")])
-        if item.visibility == "teacher":
+        if item.visibility != "family":
             rows.append([ui.button("Открыть ученику и родителям", f"j:publish:{item.id}")])
+        if item.visibility == "teacher" and item.lesson_id is not None:
+            rows.append([ui.button("Открыть в начале урока", f"j:schedulepublish:{item.id}")])
         rows.append([ui.button("Убрать материал", f"c:materialarchive:{ident}")])
     await ui.send_page(message, text, ui.keyboard(rows, f"c:materials:{item.subject_id}:0"))
 
